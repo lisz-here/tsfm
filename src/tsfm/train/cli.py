@@ -131,8 +131,10 @@ def _run_single_phase(
         device=device,
     )
 
-    if args.resume == "auto" and os.path.exists(latest_ckpt):
-        trainer.load_checkpoint(latest_ckpt, weights_only_init=False)
+    best_ckpt = os.path.join(phase_save_dir, "ckpt_best.pt")
+    auto_ckpt = latest_ckpt if os.path.exists(latest_ckpt) else (best_ckpt if os.path.exists(best_ckpt) else "")
+    if args.resume == "auto" and auto_ckpt:
+        trainer.load_checkpoint(auto_ckpt, weights_only_init=False)
     elif args.resume not in ("", "none", "auto") and os.path.exists(args.resume):
         trainer.load_checkpoint(args.resume, weights_only_init=False)
     elif phase == "adapter":
