@@ -248,6 +248,9 @@ class TimeH2OModel(nn.Module):
             h = blk(h, roles, enable_adapter=enable_adapter)
         return h, center, scale
 
+    def forward(self, *args, **kwargs) -> dict[str, torch.Tensor]:
+        return self.forward_loss(*args, **kwargs)
+
     def forward_loss(
         self,
         x_window: torch.Tensor,

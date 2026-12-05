@@ -42,6 +42,8 @@ def _run_single_phase(
         phase_overrides["max_steps"] = args.max_steps
     if args.batch_size > 0:
         phase_overrides["batch_size"] = args.batch_size
+    if args.grad_accum > 0:
+        phase_overrides["grad_accum_steps"] = args.grad_accum
 
     tcfg = TrainConfig(
         phase=phase,
@@ -50,6 +52,7 @@ def _run_single_phase(
         max_tokens_per_series=int(preset_cfg.get("max_tokens_per_series", 512)),
         backbone_lr_mult=args.backbone_lr_mult,
         max_minutes=args.max_minutes,
+        use_compile=args.compile,
         seed=args.seed,
         **phase_overrides,
     )
@@ -147,6 +150,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--batch-size", type=int, default=0, help="Override batch size")
     p.add_argument("--backbone-lr-mult", type=float, default=0.0, help="Trunk LR multiplier during adapter phase (0.0 = strictly frozen)")
     p.add_argument("--max-minutes", type=float, default=180.0, help="Session time budget before clean checkpoint exit")
+    p.add_argument("--grad-accum", type=int, default=0, help="Override grad_accum_steps (e.g. 1 on L4/A100)")
+    p.add_argument("--compile", action="store_true", help="Enable torch.compile kernel fusion on GPU")
     p.add_argument("--device", type=str, default="auto")
     p.add_argument("--seed", type=int, default=20261205)
     return p

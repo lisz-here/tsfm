@@ -36,6 +36,7 @@ class TrainConfig:
     val_batches: int = 24
     save_every: int = 500
     max_minutes: float = 180.0            # Clean checkpoint exit before Colab session timeout
+    use_compile: bool = False             # torch.compile kernel fusion (~1.8x faster on L4/A100)
     seed: int = 20261205
     # Two-stage curriculum annealing (active when real_data_dirs is provided)
     anneal_start_ratio: float = 0.80      # First 80% broad synthetic pretraining -> last 20% real-heavy annealing
@@ -112,6 +113,11 @@ class TimeH2OTrainer:
         self.optimizer = self._build_optimizer()
         self.amp_dtype, use_scaler = _select_amp_dtype(device)
         self.scaler = torch.amp.GradScaler("cuda", enabled=use_scaler)
+        self.raw_model = self.model
+        if tcfg.use_compile and device.type == "cuda":
+            print("[Compile] Enabling torch.compile(dynamic=True) fusion on decoder blocks...", flush=True)
+            for idx, blk in enumerate(self.raw_model.blocks):
+                self.raw_model.blocks[idx] = torch.compile(blk, dynamic=True)
         self.step = 0
         self.best_val_loss = float("inf")
         self.history: list[dict[str, Any]] = []
@@ -172,7 +178,7 @@ class TimeH2OTrainer:
 
     def load_checkpoint(self, ckpt_path: str, weights_only_init: bool = False) -> None:
         ckpt = torch.load(ckpt_path, map_location=self.device, weights_only=False)
-        self.model.load_state_dict(ckpt["model_state"], strict=True)
+        self.raw_model.load_state_dict(ckpt["model_state"], strict=True)
         if not weights_only_init:
             self.optimizer.load_state_dict(ckpt["optimizer_state"])
             if "scaler_state" in ckpt and self.scaler.is_enabled():
@@ -188,9 +194,9 @@ class TimeH2OTrainer:
     def save_checkpoint(self, filename: str) -> None:
         payload = {
             "step": self.step,
-            "model_config": self.model.cfg.to_dict(),
+            "model_config": self.raw_model.cfg.to_dict(),
             "train_config": self.tcfg.to_dict(),
-            "model_state": self.model.state_dict(),
+            "model_state": self.raw_model.state_dict(),
             "optimizer_state": self.optimizer.state_dict(),
             "scaler_state": self.scaler.state_dict(),
             "best_val_loss": self.best_val_loss,
@@ -204,7 +210,7 @@ class TimeH2OTrainer:
         Choose `patch_size` P in `{2, 4, 8, 16}` and slice `(start, eff_len, ctx_len)`
         so `eff_len // P <= max_tokens_per_series` and `ctx_len` is a random multiple of `P`.
         """
-        valid_ps = [p for p in self.model.cfg.patch_sizes if raw_len >= p * 4]
+        valid_ps = [p for p in self.raw_model.cfg.patch_sizes if raw_len >= p * 4]
         p = random.choice(valid_ps)
         eff_len = min(raw_len, p * self.tcfg.max_tokens_per_series)
         eff_len = (eff_len // p) * p
@@ -399,7 +405,7 @@ class TimeH2OTrainer:
                     p_ctx = int(self.tcfg.window_len * 0.75 // 16) * 16
                     p_ctx = max(16, min(self.tcfg.window_len - 16, p_ctx))
                     save_forecast_preview_png(
-                        self.model, preview_batch, self.tcfg.phase,
+                        self.raw_model, preview_batch, self.tcfg.phase,
                         ctx_len=p_ctx, pred_len=min(128, self.tcfg.window_len - p_ctx),
                         device=self.device, stage_dir=self.stage_dir, save_dir=self.save_dir,
                     )
