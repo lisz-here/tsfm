@@ -1,0 +1,44 @@
+{
+  "master_seed": 20261205,
+  "seq_len": 2048,
+  "n_max_vars": 12,
+  "max_lag": 32,
+  "presets": {
+    "smoke": {
+      "description": "本地 VS Code CPU/MPS 2秒冒烟测试（0 计算单元消耗）",
+      "seq_len": 256,
+      "pools": {
+        "univariate_kernelsynth": {"pool_id": 1, "total_samples": 16, "shard_size": 8, "batch_kernels": 4, "draws_per_kernel": 4},
+        "univariate_tsi": {"pool_id": 2, "total_samples": 32, "shard_size": 16, "batch_size": 16},
+        "multivariate_tcm": {"pool_id": 3, "total_samples": 8, "shard_size": 4, "batch_size": 4}
+      }
+    },
+    "pilot": {
+      "description": "远端 GPU 小规模探针 + Sanity Check 可视化与吞吐测算",
+      "seq_len": 2048,
+      "pools": {
+        "univariate_kernelsynth": {"pool_id": 1, "total_samples": 2000, "shard_size": 2000, "batch_kernels": 128, "draws_per_kernel": 4},
+        "univariate_tsi": {"pool_id": 2, "total_samples": 4000, "shard_size": 4000, "batch_size": 2048},
+        "multivariate_tcm": {"pool_id": 3, "total_samples": 1000, "shard_size": 1000, "batch_size": 128}
+      }
+    },
+    "standard": {
+      "description": "T4 / L4 标准持久化预训练池（34万样本，约 18 GB）",
+      "seq_len": 2048,
+      "pools": {
+        "univariate_kernelsynth": {"pool_id": 1, "total_samples": 100000, "shard_size": 5000, "batch_kernels": 64, "draws_per_kernel": 4},
+        "univariate_tsi": {"pool_id": 2, "total_samples": 200000, "shard_size": 10000, "batch_size": 1024},
+        "multivariate_tcm": {"pool_id": 3, "total_samples": 40000, "shard_size": 1000, "batch_size": 64}
+      }
+    },
+    "a100": {
+      "description": "A100 大显存高吞吐档（TF32 满载大 Batch，极速跑完大规模持久化池）",
+      "seq_len": 2048,
+      "pools": {
+        "univariate_kernelsynth": {"pool_id": 1, "total_samples": 200000, "shard_size": 10000, "batch_kernels": 256, "draws_per_kernel": 4},
+        "univariate_tsi": {"pool_id": 2, "total_samples": 400000, "shard_size": 20000, "batch_size": 4096},
+        "multivariate_tcm": {"pool_id": 3, "total_samples": 80000, "shard_size": 2000, "batch_size": 256}
+      }
+    }
+  }
+}

@@ -1,0 +1,22 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "tsfm"
+version = "0.1.0"
+description = "TimeH2O Synthetic Data Pipeline & Foundation Model Training Toolkit"
+readme = "sync.md"
+requires-python = ">=3.10"
+# 注意：Colab 已预装匹配底层 CUDA 的 torch/numpy/matplotlib，远端建议用 `pip install -e . --no-deps` 秒装，避免重装 2.5GB torch 浪费 A100 计算单元
+dependencies = [
+    "numpy>=1.24",
+    "torch>=2.1",
+    "matplotlib>=3.7",
+]
+
+[project.scripts]
+tsfm-synth = "tsfm.synth.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
