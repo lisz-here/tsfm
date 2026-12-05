@@ -68,10 +68,11 @@ class MultiScaleParityPatchStem(nn.Module):
         key = str(patch_size)
         p_idx = self.patch_sizes.index(patch_size)
 
-        z_p = (z_vals * valid_mask).view(B, V, T_tok, patch_size)
-        m_p = valid_mask.view(B, V, T_tok, patch_size)
-        f_p = is_future.view(B, V, T_tok, patch_size)
-        pos_p = torch.linspace(-1.0, 1.0, patch_size, device=z_vals.device, dtype=z_vals.dtype).view(1, 1, 1, patch_size).expand(B, V, T_tok, patch_size)
+        stem_dtype = self.odd_stems[key].weight.dtype
+        z_p = (z_vals * valid_mask).view(B, V, T_tok, patch_size).to(stem_dtype)
+        m_p = valid_mask.view(B, V, T_tok, patch_size).to(stem_dtype)
+        f_p = is_future.view(B, V, T_tok, patch_size).to(stem_dtype)
+        pos_p = torch.linspace(-1.0, 1.0, patch_size, device=z_vals.device, dtype=stem_dtype).view(1, 1, 1, patch_size).expand(B, V, T_tok, patch_size)
 
         odd_h = self.odd_stems[key](z_p)
         even_in = torch.cat([m_p, f_p, pos_p], dim=-1)
@@ -136,16 +137,18 @@ def pinball_quantile_loss(
     non_crossing_weight: float = 0.05,
 ) -> torch.Tensor:
     """
-    Pinball loss across Q quantiles + symmetric non-crossing regularization.
+    Pinball loss across Q quantiles + symmetric non-crossing regularization (computed in fp32 for T4 fp16 stability).
     pred_q: [..., L_h, Q]
     target: [..., L_h]
     """
-    diff = target.unsqueeze(-1) - pred_q  # [..., L_h, Q]
-    q = quantiles.view(*([1] * (pred_q.ndim - 1)), -1).to(pred_q.dtype)
+    pq = pred_q.float()
+    tg = target.float()
+    diff = tg.unsqueeze(-1) - pq  # [..., L_h, Q]
+    q = quantiles.view(*([1] * (pq.ndim - 1)), -1).float()
     pinball = torch.maximum(q * diff, (q - 1.0) * diff).mean()
 
-    if non_crossing_weight > 0 and pred_q.shape[-1] > 1:
-        crossing = F.relu(pred_q[..., :-1] - pred_q[..., 1:]).mean()
+    if non_crossing_weight > 0 and pq.shape[-1] > 1:
+        crossing = F.relu(pq[..., :-1] - pq[..., 1:]).mean()
         return pinball + non_crossing_weight * crossing
     return pinball
 

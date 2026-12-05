@@ -52,11 +52,15 @@ class RobustRevIN(nn.Module):
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """
         Returns:
-          z_clean   : normalized tensor with NaNs replaced by 0.0 (odd-parity safe)
+          z_clean   : normalized float32 tensor with NaNs replaced by 0.0 (odd-parity safe)
           valid_mask: 1.0 where x was finite, 0.0 where x was NaN (even-parity channel)
+        Always computed in fp32 so T4 fp16 autocast never overflows on extreme heavy-tailed inputs!
         """
-        valid_mask = torch.isfinite(x).to(x.dtype)
-        z = (torch.nan_to_num(x, nan=0.0) - center) / scale
+        xf = x.float()
+        cf = center.float()
+        sf = scale.float()
+        valid_mask = torch.isfinite(xf).float()
+        z = (torch.nan_to_num(xf, nan=0.0) - cf) / sf
         if self.soft_clip > 0:
             c = self.soft_clip
             z = torch.arcsinh(z / c) * c
@@ -70,16 +74,15 @@ class RobustRevIN(nn.Module):
         scale: torch.Tensor,
     ) -> torch.Tensor:
         """
-        Inverse transform for predicted quantiles `z_pred` of shape [..., T_pred, Q].
-        Note: we invert the linear location-scale transform directly so model outputs
-        live in damped-normalized quantile space during loss computation or physical space at inference.
+        Inverse transform in fp32 (prevents `sinh` overflow beyond fp16 max=65504 on T4 GPUs!).
         """
-        # Expand center/scale [..., 1] -> [..., 1, 1] when z_pred has trailing quantile dim
-        while center.ndim < z_pred.ndim:
-            center = center.unsqueeze(-1)
-            scale = scale.unsqueeze(-1)
+        zp = z_pred.float()
+        cf = center.float()
+        sf = scale.float()
+        while cf.ndim < zp.ndim:
+            cf = cf.unsqueeze(-1)
+            sf = sf.unsqueeze(-1)
         if self.soft_clip > 0:
             c = self.soft_clip
-            # Clamp slightly inside sinh float32 overflow (~85) for complete training safety
-            z_pred = torch.sinh((z_pred / c).clamp(-12.0, 12.0)) * c
-        return z_pred * scale + center
+            zp = torch.sinh((zp / c).clamp(-10.0, 10.0)) * c
+        return zp * sf + cf
