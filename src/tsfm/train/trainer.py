@@ -113,11 +113,10 @@ class TimeH2OTrainer:
         self.optimizer = self._build_optimizer()
         self.amp_dtype, use_scaler = _select_amp_dtype(device)
         self.scaler = torch.amp.GradScaler("cuda", enabled=use_scaler)
-        self.raw_model = self.model
+        self.raw_model = model
         if tcfg.use_compile and device.type == "cuda":
-            print("[Compile] Enabling torch.compile(dynamic=True) fusion on decoder blocks...", flush=True)
-            for idx, blk in enumerate(self.raw_model.blocks):
-                self.raw_model.blocks[idx] = torch.compile(blk, dynamic=True)
+            print("[Compile] Enabling torch.compile(dynamic=True) model wrapper...", flush=True)
+            self.model = torch.compile(self.raw_model, dynamic=True)
         self.step = 0
         self.best_val_loss = float("inf")
         self.history: list[dict[str, Any]] = []
@@ -178,7 +177,10 @@ class TimeH2OTrainer:
 
     def load_checkpoint(self, ckpt_path: str, weights_only_init: bool = False) -> None:
         ckpt = torch.load(ckpt_path, map_location=self.device, weights_only=False)
-        self.raw_model.load_state_dict(ckpt["model_state"], strict=True)
+        clean_state = {k.replace("._orig_mod.", "."): v for k, v in ckpt["model_state"].items()}
+        if any(k.startswith("_orig_mod.") for k in clean_state):
+            clean_state = {k.removeprefix("_orig_mod."): v for k, v in clean_state.items()}
+        self.raw_model.load_state_dict(clean_state, strict=True)
         if not weights_only_init:
             self.optimizer.load_state_dict(ckpt["optimizer_state"])
             if "scaler_state" in ckpt and self.scaler.is_enabled():
@@ -229,7 +231,7 @@ class TimeH2OTrainer:
             obs_w, clean_w = batch
             obs_slice = obs_w[:, start : start + eff_len].to(self.device, non_blocking=True)
             clean_slice = clean_w[:, start : start + eff_len].to(self.device, non_blocking=True)
-            return self.model.forward_loss(
+            return self.model(
                 x_window=obs_slice,
                 y_future_clean=clean_slice[:, ctx_len:],
                 ctx_len=ctx_len,
@@ -243,7 +245,7 @@ class TimeH2OTrainer:
             x_slice = x_win[:, :, start : start + eff_len].to(self.device, non_blocking=True)
             y_slice = y_clean_tgt[:, start : start + eff_len].to(self.device, non_blocking=True)
             roles_dev = obs_roles.to(self.device, non_blocking=True)
-            return self.model.forward_loss(
+            return self.model(
                 x_window=x_slice,
                 y_future_clean=y_slice[:, ctx_len:],
                 ctx_len=ctx_len,

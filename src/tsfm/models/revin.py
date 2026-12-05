@@ -16,6 +16,7 @@ class RobustRevIN(nn.Module):
         self.soft_clip = float(soft_clip)
         self.eps = float(eps)
 
+    @torch._dynamo.disable
     @torch.no_grad()
     def compute_stats(self, x_ctx: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """
