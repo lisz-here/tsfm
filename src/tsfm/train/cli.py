@@ -40,10 +40,26 @@ def _run_single_phase(
     phase_overrides = dict(preset_cfg[phase])
     if args.max_steps > 0:
         phase_overrides["max_steps"] = args.max_steps
+    if phase == "backbone" and args.backbone_steps > 0:
+        phase_overrides["max_steps"] = args.backbone_steps
+    if phase == "adapter" and args.adapter_steps > 0:
+        phase_overrides["max_steps"] = args.adapter_steps
     if args.batch_size > 0:
         phase_overrides["batch_size"] = args.batch_size
     if args.grad_accum > 0:
         phase_overrides["grad_accum_steps"] = args.grad_accum
+    elif device.type == "cuda":
+        # Auto-collapse grad_accum into single larger batch on L4 (22.5GB) / A100 (40GB+) for higher throughput
+        vram_gb = torch.cuda.get_device_properties(0).total_memory / (1024 ** 3)
+        if vram_gb >= 20.0 and int(phase_overrides.get("grad_accum_steps", 1)) > 1:
+            eff_bs = int(phase_overrides["batch_size"]) * int(phase_overrides["grad_accum_steps"])
+            if phase == "backbone" or vram_gb >= 35.0:
+                phase_overrides["batch_size"] = eff_bs
+                phase_overrides["grad_accum_steps"] = 1
+            else:
+                # L4 22.5GB in 12-var adapter phase: double batch_size and halve grad_accum safely
+                phase_overrides["batch_size"] = int(phase_overrides["batch_size"]) * 2
+                phase_overrides["grad_accum_steps"] = max(1, int(phase_overrides["grad_accum_steps"]) // 2)
 
     tcfg = TrainConfig(
         phase=phase,
@@ -146,7 +162,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--resume", type=str, default="auto", help="'auto' resumes from ckpt_latest.pt if present, 'none' starts fresh")
     p.add_argument("--model-preset", type=str, default="", help="Override model scale: tiny | small | base")
     p.add_argument("--window-len", type=int, default=0, help="Override sequence window length")
-    p.add_argument("--max-steps", type=int, default=0, help="Override max training steps per phase")
+    p.add_argument("--max-steps", type=int, default=0, help="Override max training steps for all phases")
+    p.add_argument("--backbone-steps", type=int, default=0, help="Override Stage 1 backbone max_steps")
+    p.add_argument("--adapter-steps", type=int, default=0, help="Override Stage 2 adapter max_steps")
     p.add_argument("--batch-size", type=int, default=0, help="Override batch size")
     p.add_argument("--backbone-lr-mult", type=float, default=0.0, help="Trunk LR multiplier during adapter phase (0.0 = strictly frozen)")
     p.add_argument("--max-minutes", type=float, default=180.0, help="Session time budget before clean checkpoint exit")
