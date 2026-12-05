@@ -12,6 +12,7 @@ from torch.utils.data import DataLoader
 
 from tsfm.data.dataset import TimeH2OMMapDataset
 from tsfm.models import TimeH2OConfig, TimeH2OModel
+from tsfm.train.plotting import append_jsonl, save_forecast_preview_png, save_training_curves_png
 
 
 @dataclass
@@ -114,6 +115,7 @@ class TimeH2OTrainer:
         self.step = 0
         self.best_val_loss = float("inf")
         self.history: list[dict[str, Any]] = []
+        self.train_history: list[dict[str, Any]] = []
 
     def _build_optimizer(self) -> torch.optim.Optimizer:
         adapter_decay, adapter_nodecay = [], []
@@ -178,6 +180,7 @@ class TimeH2OTrainer:
             self.step = int(ckpt.get("step", 0))
             self.best_val_loss = float(ckpt.get("best_val_loss", float("inf")))
             self.history = list(ckpt.get("history", []))
+            self.train_history = list(ckpt.get("train_history", []))
             print(f"[Resume] Restored full training state from {ckpt_path} at step={self.step}", flush=True)
         else:
             print(f"[Init] Loaded pretrained weights from {ckpt_path} for phase='{self.tcfg.phase}'", flush=True)
@@ -192,6 +195,7 @@ class TimeH2OTrainer:
             "scaler_state": self.scaler.state_dict(),
             "best_val_loss": self.best_val_loss,
             "history": self.history,
+            "train_history": self.train_history,
         }
         _atomic_save_ckpt(payload, self.stage_dir, self.save_dir, filename)
 
@@ -368,9 +372,14 @@ class TimeH2OTrainer:
             if self.step % self.tcfg.log_every == 0 or self.step == 1:
                 dt = time.perf_counter() - t_log
                 steps_per_s = log_steps / max(1e-6, dt)
+                avg_l = running_loss / log_steps
+                avg_w = running_wql / log_steps
+                rec = {"type": "train", "step": self.step, "loss": round(avg_l, 5), "wql": round(avg_w, 5), "lr": lr_now}
+                self.train_history.append(rec)
+                append_jsonl(rec, os.path.join(self.save_dir, "metrics.jsonl"))
                 print(
                     f"[Step {self.step:6d}/{self.tcfg.max_steps}] "
-                    f"loss={running_loss/log_steps:.4f} | wql={running_wql/log_steps:.4f} | "
+                    f"loss={avg_l:.4f} | wql={avg_w:.4f} | "
                     f"lr={lr_now:.2e} | {steps_per_s:.2f} step/s",
                     flush=True,
                 )
@@ -383,6 +392,19 @@ class TimeH2OTrainer:
                 v_metrics = self.evaluate(val_loader)
                 v_metrics["step"] = self.step
                 self.history.append(v_metrics)
+                append_jsonl({"type": "val", **v_metrics}, os.path.join(self.save_dir, "metrics.jsonl"))
+                save_training_curves_png(self.train_history, self.history, self.tcfg.phase, self.stage_dir, self.save_dir)
+                try:
+                    preview_batch = next(iter(val_loader))
+                    p_ctx = int(self.tcfg.window_len * 0.75 // 16) * 16
+                    p_ctx = max(16, min(self.tcfg.window_len - 16, p_ctx))
+                    save_forecast_preview_png(
+                        self.model, preview_batch, self.tcfg.phase,
+                        ctx_len=p_ctx, pred_len=min(128, self.tcfg.window_len - p_ctx),
+                        device=self.device, stage_dir=self.stage_dir, save_dir=self.save_dir,
+                    )
+                except Exception as plot_err:
+                    print(f"[Plot Warn] {plot_err}", flush=True)
                 probe_str = (
                     f" | shuf_wql={v_metrics['val_wql_shuffled']:.4f} (cov_gain={v_metrics['cov_gain_wql']:+.4f})"
                     if "cov_gain_wql" in v_metrics
