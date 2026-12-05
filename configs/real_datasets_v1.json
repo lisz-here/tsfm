@@ -1,0 +1,40 @@
+{
+  "seq_len": 2048,
+  "stride": 1024,
+  "downsample_rates": [1, 2, 4],
+  "max_nan_ratio": 0.20,
+  "shard_size": 5000,
+  "pretrain_hf_subsets": [
+    {"repo": "autogluon/chronos_datasets", "name": "mexico_city_bikes", "domain": "transport"},
+    {"repo": "autogluon/chronos_datasets", "name": "ercot", "domain": "energy"},
+    {"repo": "autogluon/chronos_datasets", "name": "solar", "domain": "energy"},
+    {"repo": "autogluon/chronos_datasets", "name": "kdd_cup_2018_without_missing", "domain": "nature_air"},
+    {"repo": "autogluon/chronos_datasets", "name": "dominick", "domain": "retail"},
+    {"repo": "autogluon/chronos_datasets", "name": "uber_tlc_hourly", "domain": "transport"},
+    {"repo": "autogluon/chronos_datasets", "name": "uber_tlc_daily", "domain": "transport"},
+    {"repo": "autogluon/chronos_datasets", "name": "wind_farms_daily", "domain": "energy"},
+    {"repo": "autogluon/chronos_datasets", "name": "wiki_daily_100k", "domain": "web", "max_series": 15000}
+  ],
+  "benchmark_ltsf_csvs": [
+    {"name": "ETTh1", "url": "https://raw.githubusercontent.com/zhouhaoyi/ETDataset/main/ETT-small/ETTh1.csv"},
+    {"name": "ETTh2", "url": "https://raw.githubusercontent.com/zhouhaoyi/ETDataset/main/ETT-small/ETTh2.csv"},
+    {"name": "ETTm1", "url": "https://raw.githubusercontent.com/zhouhaoyi/ETDataset/main/ETT-small/ETTm1.csv"},
+    {"name": "ETTm2", "url": "https://raw.githubusercontent.com/zhouhaoyi/ETDataset/main/ETT-small/ETTm2.csv"}
+  ],
+  "benchmark_hf_subsets": [
+    {"group": "m4_monash", "repo": "autogluon/chronos_datasets", "name": "m4_hourly"},
+    {"group": "m4_monash", "repo": "autogluon/chronos_datasets", "name": "m4_daily"},
+    {"group": "m4_monash", "repo": "autogluon/chronos_datasets", "name": "m4_weekly"},
+    {"group": "m4_monash", "repo": "autogluon/chronos_datasets", "name": "m4_monthly"},
+    {"group": "m4_monash", "repo": "autogluon/chronos_datasets", "name": "monash_electricity_hourly"},
+    {"group": "m4_monash", "repo": "autogluon/chronos_datasets", "name": "monash_traffic"},
+    {"group": "m4_monash", "repo": "autogluon/chronos_datasets", "name": "monash_weather"},
+    {"group": "m4_monash", "repo": "autogluon/chronos_datasets", "name": "monash_australian_electricity_demand"},
+    {"group": "m4_monash", "repo": "autogluon/chronos_datasets", "name": "monash_tourism_monthly"},
+    {"group": "m4_monash", "repo": "autogluon/chronos_datasets", "name": "monash_nn5_daily_without_missing"},
+    {"group": "m4_monash", "repo": "autogluon/chronos_datasets", "name": "monash_hospital"},
+    {"group": "m4_monash", "repo": "autogluon/chronos_datasets", "name": "monash_fred_md"}
+  ],
+  "fev_bench_repo": "autogluon/fev_datasets",
+  "fev_max_configs_core": 15
+}
