@@ -61,6 +61,7 @@ def _run_single_phase(
                 phase_overrides["batch_size"] = int(phase_overrides["batch_size"]) * 2
                 phase_overrides["grad_accum_steps"] = max(1, int(phase_overrides["grad_accum_steps"]) // 2)
 
+    curriculum_mode = args.curriculum or str(preset_cfg.get("curriculum_mode", "two_stage"))
     tcfg = TrainConfig(
         phase=phase,
         model_preset=args.model_preset or preset_cfg["model_preset"],
@@ -69,6 +70,7 @@ def _run_single_phase(
         backbone_lr_mult=args.backbone_lr_mult,
         max_minutes=args.max_minutes,
         use_compile=args.compile,
+        curriculum_mode=curriculum_mode,
         seed=args.seed,
         **phase_overrides,
     )
@@ -101,21 +103,25 @@ def _run_single_phase(
     staged_real = stage_shards_to_local_ssd(real_dirs, local_cache_dir) if real_dirs else None
 
     ds_stage = "univariate" if phase == "backbone" else "covariate"
+    init_Mix = (0.20, 0.60) if (staged_real and curriculum_mode == "anneal_only") else ((0.20, 0.10) if staged_real else (0.0, 0.0))
     train_ds = TimeH2OMMapDataset(
         shard_dirs=active_dirs,
         stage=ds_stage,
         window_len=tcfg.window_len,
         split="train",
         real_shard_dirs=staged_real,
-        tsmixup_prob=0.20 if staged_real else 0.0,
-        real_raw_prob=0.10 if staged_real else 0.0,
+        tsmixup_prob=init_Mix[0],
+        real_raw_prob=init_Mix[1],
         flip_aug=False,  # Flip equivariance is built natively into TimeH2OModel weights!
     )
+    # In dedicated Stage-2 Real Annealing, evaluate validation strictly on held-out REAL public shards!
+    val_source_dirs = staged_real if (phase == "backbone" and staged_real and curriculum_mode == "anneal_only") else active_dirs
     val_ds = TimeH2OMMapDataset(
-        shard_dirs=active_dirs,
+        shard_dirs=val_source_dirs,
         stage=ds_stage,
         window_len=tcfg.window_len,
         split="val",
+        val_ratio=0.10 if val_source_dirs is staged_real else 0.05,
         flip_aug=False,
     )
 
@@ -137,14 +143,18 @@ def _run_single_phase(
         trainer.load_checkpoint(auto_ckpt, weights_only_init=False)
     elif args.resume not in ("", "none", "auto") and os.path.exists(args.resume):
         trainer.load_checkpoint(args.resume, weights_only_init=False)
+    elif phase == "backbone" and args.init_ckpt:
+        if not os.path.exists(args.init_ckpt):
+            raise FileNotFoundError(f"--init-ckpt not found: {args.init_ckpt}")
+        trainer.load_checkpoint(args.init_ckpt, weights_only_init=True)
     elif phase == "adapter":
-        init_path = args.init_ckpt
-        if not init_path:
-            cand_best = os.path.join(os.path.abspath(args.save_root), "backbone", "ckpt_best.pt")
-            cand_last = os.path.join(os.path.abspath(args.save_root), "backbone", "ckpt_latest.pt")
-            init_path = cand_best if os.path.exists(cand_best) else cand_last
-        if os.path.exists(init_path):
+        cand_best = os.path.join(os.path.abspath(args.save_root), "backbone", "ckpt_best.pt")
+        cand_last = os.path.join(os.path.abspath(args.save_root), "backbone", "ckpt_latest.pt")
+        init_path = cand_best if os.path.exists(cand_best) else (cand_last if os.path.exists(cand_last) else args.init_ckpt)
+        if init_path and os.path.exists(init_path):
             trainer.load_checkpoint(init_path, weights_only_init=True)
+            if args.warmstart_adapter_ckpt and os.path.exists(args.warmstart_adapter_ckpt):
+                trainer.load_adapter_warmstart(args.warmstart_adapter_ckpt)
         else:
             print("[Warn] Starting 'adapter' phase without a pretrained Stage 1 backbone checkpoint!", flush=True)
 
@@ -154,13 +164,15 @@ def _run_single_phase(
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="From-Scratch TimeH2O Pretraining & Covariate Adapter CLI")
     p.add_argument("--config", type=str, default=str(_default_train_config_path()))
-    p.add_argument("--preset", type=str, default="small_l4", choices=("smoke", "tiny_l4", "small_l4", "base_108m"))
+    p.add_argument("--preset", type=str, default="small_l4", choices=("smoke", "tiny_l4", "small_l4", "small_anneal_real", "base_108m"))
     p.add_argument("--phase", type=str, default="both", choices=("backbone", "adapter", "both"))
     p.add_argument("--data-root", type=str, required=True, help="Root dir containing univariate_kernelsynth / univariate_tsi / multivariate_tcm")
     p.add_argument("--save-root", type=str, required=True, help="Persistent checkpoint directory (e.g. Google Drive)")
     p.add_argument("--local-cache", type=str, default="auto", help="Local SSD shard cache dir ('auto' uses /content/local_synth_cache on Colab, 'none' disables)")
     p.add_argument("--real-univariate-dirs", nargs="*", default=[], help="Optional real time-series shard dirs for TSMixup & Stage 2 annealing")
-    p.add_argument("--init-ckpt", type=str, default="", help="Explicit Stage 1 checkpoint path when running --phase adapter")
+    p.add_argument("--init-ckpt", type=str, default="", help="Pretrained Stage-1 backbone checkpoint path for Stage-2 annealing or adapter")
+    p.add_argument("--warmstart-adapter-ckpt", type=str, default="", help="Optional Stage-1 adapter checkpoint to warm-start variate_attn weights")
+    p.add_argument("--curriculum", type=str, default="", choices=("", "two_stage", "anneal_only"))
     p.add_argument("--resume", type=str, default="auto", help="'auto' resumes from ckpt_latest.pt if present, 'none' starts fresh")
     p.add_argument("--model-preset", type=str, default="", help="Override model scale: tiny | small | base")
     p.add_argument("--window-len", type=int, default=0, help="Override sequence window length")

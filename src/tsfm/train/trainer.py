@@ -39,6 +39,7 @@ class TrainConfig:
     use_compile: bool = False             # torch.compile kernel fusion (~1.8x faster on L4/A100)
     seed: int = 20261205
     # Two-stage curriculum annealing (active when real_data_dirs is provided)
+    curriculum_mode: str = "two_stage"    # "two_stage" (80% stage1 -> 20% stage2) | "anneal_only" (pure Stage 2: 60% real + 20% mixup + 20% synth)
     anneal_start_ratio: float = 0.80      # First 80% broad synthetic pretraining -> last 20% real-heavy annealing
 
     def to_dict(self) -> dict[str, Any]:
@@ -163,15 +164,19 @@ class TimeH2OTrainer:
         for g in self.optimizer.param_groups:
             g["lr"] = g["base_lr"] * mult
 
-        # Two-stage curriculum annealing when real data pool is mounted
+        # Curriculum mixing when real data pool is mounted
         if self.train_ds.real_index:
-            frac = float(step) / float(max(1, cfg.max_steps))
-            if frac < cfg.anneal_start_ratio:
-                # Stage 1: 70% synthetic + 20% TSMixup + 10% real
-                self.train_ds.set_curriculum_probs(tsmixup_prob=0.20, real_raw_prob=0.10)
-            else:
-                # Stage 2: 20% synthetic + 20% TSMixup + 60% real
+            if cfg.curriculum_mode == "anneal_only":
+                # Dedicated post-pretrain Stage 2 Annealing: 60% Real + 20% TSMixup + 20% Synthetic
                 self.train_ds.set_curriculum_probs(tsmixup_prob=0.20, real_raw_prob=0.60)
+            else:
+                frac = float(step) / float(max(1, cfg.max_steps))
+                if frac < cfg.anneal_start_ratio:
+                    # Stage 1: 70% synthetic + 20% TSMixup + 10% real
+                    self.train_ds.set_curriculum_probs(tsmixup_prob=0.20, real_raw_prob=0.10)
+                else:
+                    # Stage 2: 20% synthetic + 20% TSMixup + 60% real
+                    self.train_ds.set_curriculum_probs(tsmixup_prob=0.20, real_raw_prob=0.60)
 
         return cfg.peak_lr * mult
 
@@ -192,6 +197,20 @@ class TimeH2OTrainer:
             print(f"[Resume] Restored full training state from {ckpt_path} at step={self.step}", flush=True)
         else:
             print(f"[Init] Loaded pretrained weights from {ckpt_path} for phase='{self.tcfg.phase}'", flush=True)
+
+    def load_adapter_warmstart(self, adapter_ckpt_path: str) -> None:
+        """Overlay ONLY adapter parameters (`variate_attn` & `role_emb`) onto an already-loaded annealed trunk."""
+        ckpt = torch.load(adapter_ckpt_path, map_location=self.device, weights_only=False)
+        src_state = {k.replace("._orig_mod.", "."): v for k, v in ckpt["model_state"].items()}
+        cur_state = self.raw_model.state_dict()
+        copied = 0
+        for k, v in src_state.items():
+            k_clean = k.removeprefix("_orig_mod.")
+            if ("variate_attn" in k_clean or "role_emb" in k_clean) and k_clean in cur_state:
+                cur_state[k_clean] = v
+                copied += 1
+        self.raw_model.load_state_dict(cur_state, strict=True)
+        print(f"[Warmstart] Overlaid {copied} adapter tensors from {adapter_ckpt_path} onto annealed trunk", flush=True)
 
     def save_checkpoint(self, filename: str) -> None:
         payload = {

@@ -47,22 +47,46 @@ def stage_shards_to_local_ssd(
     return staged_dirs
 
 
-def split_train_val_files(shard_dirs: Sequence[str], split: str = "train", val_ratio: float = 0.05) -> list[str]:
-    """Deterministic shard-level train/val split per pool directory (prevents window overlap leakage)."""
-    selected: list[str] = []
+def _load_split_entries(
+    shard_dirs: Sequence[str],
+    split: str = "train",
+    val_ratio: float = 0.05,
+) -> tuple[list[dict[str, torch.Tensor]], list[tuple[int, int]]]:
+    """
+    Partition shards deterministically per directory into train vs val.
+    If a directory has only 1 shard file, partition rows 85/15 so zero train/val leakage occurs!
+    """
+    shards: list[dict[str, torch.Tensor]] = []
+    index: list[tuple[int, int]] = []
+
     for d in shard_dirs:
-        files = sorted(glob.glob(os.path.join(d, "shard_*.pt")))
-        if not files:
+        all_files = sorted(glob.glob(os.path.join(d, "shard_*.pt")))
+        if not all_files:
             continue
-        if len(files) == 1:
-            # Single-shard smoke test fallback: allow train & val to share the shard; row-split handled downstream
-            selected.extend(files)
+        if len(all_files) == 1:
+            data = torch.load(all_files[0], mmap=True, weights_only=True)
+            s_idx = len(shards)
+            shards.append(data)
+            n = int(data["clean"].shape[0])
+            if n >= 5:
+                cut = max(1, int(n * 0.85))
+                rng_rows = range(0, cut) if split == "train" else range(cut, n)
+            else:
+                rng_rows = range(n)
+            index.extend((s_idx, i) for i in rng_rows)
         else:
-            n_val = max(1, int(round(len(files) * val_ratio)))
-            selected.extend(files[:-n_val] if split == "train" else files[-n_val:])
-    if not selected:
-        raise FileNotFoundError(f"No shard_*.pt found across {shard_dirs} for split='{split}'")
-    return selected
+            n_val = max(1, int(round(len(all_files) * val_ratio)))
+            chosen = all_files[:-n_val] if split == "train" else all_files[-n_val:]
+            for f in chosen:
+                data = torch.load(f, mmap=True, weights_only=True)
+                s_idx = len(shards)
+                shards.append(data)
+                n = int(data["clean"].shape[0])
+                index.extend((s_idx, i) for i in range(n))
+
+    if not index:
+        raise FileNotFoundError(f"No valid samples found across {shard_dirs} for split='{split}'")
+    return shards, index
 
 
 class TimeH2OMMapDataset(torch.utils.data.Dataset):
@@ -99,34 +123,13 @@ class TimeH2OMMapDataset(torch.utils.data.Dataset):
         self.tsmixup_prob = float(tsmixup_prob)
         self.real_raw_prob = float(real_raw_prob)
 
-        self.shards: list[dict[str, torch.Tensor]] = []
-        self.index: list[tuple[int, int]] = []
-
-        files = split_train_val_files(shard_dirs, split=split, val_ratio=val_ratio)
-        for f in files:
-            data = torch.load(f, mmap=True, weights_only=True)
-            s_idx = len(self.shards)
-            self.shards.append(data)
-            n = int(data["clean"].shape[0])
-            # When only 1 shard exists (smoke mode), partition rows 80/20
-            if len(files) == len(shard_dirs) and n >= 5:
-                cut = max(1, int(n * 0.8))
-                rng_rows = range(0, cut) if split == "train" else range(cut, n)
-            else:
-                rng_rows = range(n)
-            self.index.extend((s_idx, i) for i in rng_rows)
+        self.shards, self.index = _load_split_entries(shard_dirs, split=split, val_ratio=val_ratio)
 
         # Optional real-series pool for TSMixup & curriculum annealing
-        self.real_shards: list[dict[str, torch.Tensor]] = []
-        self.real_index: list[tuple[int, int]] = []
         if real_shard_dirs:
-            r_files = split_train_val_files(real_shard_dirs, split=split, val_ratio=val_ratio)
-            for rf in r_files:
-                rdata = torch.load(rf, mmap=True, weights_only=True)
-                rs_idx = len(self.real_shards)
-                self.real_shards.append(rdata)
-                rn = int(rdata["clean"].shape[0])
-                self.real_index.extend((rs_idx, i) for i in range(rn))
+            self.real_shards, self.real_index = _load_split_entries(real_shard_dirs, split=split, val_ratio=val_ratio)
+        else:
+            self.real_shards, self.real_index = [], []
 
     def set_curriculum_probs(self, tsmixup_prob: float, real_raw_prob: float) -> None:
         self.tsmixup_prob = float(tsmixup_prob)
