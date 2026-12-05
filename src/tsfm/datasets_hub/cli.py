@@ -92,6 +92,168 @@ def _iter_1d_series_from_hf(ds, max_series: int | None = None) -> Iterator[np.nd
                     break
 
 
+# Known dataset roots appearing inside Salesforce/GiftEval (excluded when building GIFT-Eval clean pretrain shards!)
+GIFTEVAL_OVERLAP_KEYWORDS = (
+    "solar",
+    "kdd_cup",
+    "m4_",
+    "ett",
+    "electricity",
+    "jena_weather",
+    "hospital",
+    "covid_deaths",
+    "us_births",
+    "saugeen",
+    "temperature_rain",
+    "car_parts",
+    "hierarchical_sales",
+    "restaurant",
+    "bitbrains",
+    "bizitobs",
+    "loop_seattle",
+    "sz_taxi",
+    "m_dense",
+)
+
+
+def is_gifteval_safe(subset_name: str, gifteval_dir: str | None = None) -> bool:
+    low = subset_name.lower()
+    if any(kw in low for kw in GIFTEVAL_OVERLAP_KEYWORDS):
+        return False
+    if gifteval_dir and os.path.isdir(gifteval_dir):
+        for entry in os.listdir(gifteval_dir):
+            e_low = entry.lower()
+            if len(e_low) >= 4 and (e_low in low or low in e_low):
+                return False
+    return True
+
+
+def download_gifteval_repo(out_bench_root: str, stage_root: str) -> dict[str, Any]:
+    """Download official `Salesforce/GiftEval` benchmark repository preserving exact Arrow hierarchy."""
+    from huggingface_hub import snapshot_download
+
+    final_dir = os.path.join(out_bench_root, "gift_eval")
+    marker = os.path.join(final_dir, "_SUCCESS")
+    if os.path.exists(marker):
+        print(f"[GIFT-Eval | Skip] Already persisted at {final_dir}", flush=True)
+        return {"status": "exists", "path": final_dir}
+
+    t0 = time.perf_counter()
+    stage_dir = os.path.join(stage_root, "gift_eval_dl")
+    os.makedirs(stage_dir, exist_ok=True)
+    print("[GIFT-Eval | Pull] Downloading Salesforce/GiftEval via snapshot_download ...", flush=True)
+    snapshot_download(
+        repo_id="Salesforce/GiftEval",
+        repo_type="dataset",
+        local_dir=stage_dir,
+        local_dir_use_symlinks=False,
+    )
+
+    # Copy dataset subdirectories incrementally to Google Drive so large multi-GB transfer is safe & resumable
+    os.makedirs(final_dir, exist_ok=True)
+    total_bytes = 0
+    for item in sorted(os.listdir(stage_dir)):
+        if item.startswith(".cache") or item.startswith(".huggingface"):
+            continue
+        src_p = os.path.join(stage_dir, item)
+        dst_p = os.path.join(final_dir, item)
+        if os.path.isdir(src_p):
+            if not os.path.exists(os.path.join(dst_p, "_COPIED")):
+                tmp_d = dst_p + "_tmp"
+                shutil.rmtree(tmp_d, ignore_errors=True)
+                shutil.copytree(src_p, tmp_d)
+                shutil.rmtree(dst_p, ignore_errors=True)
+                os.replace(tmp_d, dst_p)
+                Path(os.path.join(dst_p, "_COPIED")).touch()
+            shutil.rmtree(src_p, ignore_errors=True)
+        elif os.path.isfile(src_p):
+            tmp_f = dst_p + ".tmp"
+            shutil.copyfile(src_p, tmp_f)
+            os.replace(tmp_f, dst_p)
+            os.remove(src_p)
+
+    for r, _, files in os.walk(final_dir):
+        for fn in files:
+            total_bytes += os.path.getsize(os.path.join(r, fn))
+    Path(marker).touch()
+    shutil.rmtree(stage_dir, ignore_errors=True)
+    gb = round(total_bytes / (1024 ** 3), 3)
+    print(f"[GIFT-Eval | OK] Persisted to {final_dir} ({gb} GB in {(time.perf_counter() - t0)/60:.1f} min)", flush=True)
+    return {"status": "ok", "path": final_dir, "gb": gb}
+
+
+def build_gifteval_clean_pretrain_shards(
+    cfg: dict,
+    out_pretrain_root: str,
+    gifteval_dir: str,
+    stage_root: str,
+) -> dict[str, Any]:
+    """
+    Build `tsfm_shards_univariate_gifteval_clean/` strictly from already-downloaded `raw_arrow/`
+    subsets that have ZERO overlap with `Salesforce/GiftEval`!
+    """
+    from datasets import load_from_disk
+
+    raw_arrow_root = os.path.join(out_pretrain_root, "raw_arrow")
+    clean_shard_dir = os.path.join(out_pretrain_root, "tsfm_shards_univariate_gifteval_clean")
+    os.makedirs(clean_shard_dir, exist_ok=True)
+
+    existing = sorted(p for p in os.listdir(clean_shard_dir) if p.startswith("shard_") and p.endswith(".pt"))
+    if existing:
+        print(f"[GIFT-Clean Shards | Skip] Already built {len(existing)} zero-leakage shards in {clean_shard_dir}", flush=True)
+        return {"clean_shards": len(existing), "path": clean_shard_dir}
+
+    if not os.path.isdir(raw_arrow_root):
+        print("[GIFT-Clean Shards | Info] raw_arrow/ not found yet; skipping clean shard rebuild.", flush=True)
+        return {"clean_shards": 0}
+
+    seq_len = int(cfg["seq_len"])
+    stride = int(cfg["stride"])
+    ds_rates = tuple(int(r) for r in cfg["downsample_rates"])
+    max_nan_ratio = float(cfg["max_nan_ratio"])
+    shard_size = int(cfg["shard_size"])
+
+    kept_subsets, dropped_subsets = [], []
+    buf: list[tuple[np.ndarray, np.ndarray]] = []
+    next_id = 0
+    total_wins = 0
+
+    for sub in sorted(os.listdir(raw_arrow_root)):
+        sub_path = os.path.join(raw_arrow_root, sub)
+        if not os.path.isdir(sub_path):
+            continue
+        if not is_gifteval_safe(sub, gifteval_dir):
+            dropped_subsets.append(sub)
+            print(f"  [Leakage Guard] Excluded '{sub}' (overlaps with GIFT-Eval benchmark!)", flush=True)
+            continue
+
+        kept_subsets.append(sub)
+        ds_obj = load_from_disk(sub_path)
+        split_iter = ds_obj["train"] if isinstance(ds_obj, dict) and "train" in ds_obj else ds_obj
+        max_s = 15000 if "wiki" in sub else None
+        for s1d in _iter_1d_series_from_hf(split_iter, max_series=max_s):
+            wins = extract_real_windows_1d(s1d, seq_len=seq_len, stride=stride, downsample_rates=ds_rates, max_nan_ratio=max_nan_ratio)
+            if wins:
+                buf.extend(wins)
+                total_wins += len(wins)
+                if len(buf) >= shard_size:
+                    next_id, _ = flush_windows_to_shards(
+                        buf, shard_size=shard_size, next_shard_id=next_id,
+                        stage_dir=os.path.join(stage_root, "gift_clean_shards"),
+                        final_shard_dir=clean_shard_dir, force_all=False,
+                    )
+
+    if buf:
+        next_id, _ = flush_windows_to_shards(
+            buf, shard_size=shard_size, next_shard_id=next_id,
+            stage_dir=os.path.join(stage_root, "gift_clean_shards"),
+            final_shard_dir=clean_shard_dir, force_all=True,
+        )
+
+    print(f"[GIFT-Clean Shards | OK] Built {next_id} zero-leakage shards ({total_wins} windows) | kept={kept_subsets} | excluded={dropped_subsets}", flush=True)
+    return {"clean_shards": next_id, "total_windows": total_wins, "kept": kept_subsets, "excluded": dropped_subsets}
+
+
 def download_ltsf_csvs(csv_specs: list[dict], out_bench_root: str, stage_root: str) -> list[dict]:
     ltsf_dir = os.path.join(out_bench_root, "ltsf_classic")
     os.makedirs(ltsf_dir, exist_ok=True)
@@ -298,7 +460,7 @@ def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="Download Canonical Real Time-Series Pretrain & Benchmark Datasets to Drive")
     p.add_argument("--config", type=str, default=str(_default_cfg_path()))
     p.add_argument("--drive-root", type=str, required=True, help="Parent Drive dir (e.g. /content/drive/MyDrive) alongside timeh2o_synth_v1")
-    p.add_argument("--mode", type=str, default="all", choices=("all", "pretrain", "benchmarks"))
+    p.add_argument("--mode", type=str, default="all", choices=("all", "pretrain", "benchmarks", "gifteval"))
     p.add_argument("--tier", type=str, default="core", choices=("core", "full"), help="'core' pulls curated high-value suite; 'full' pulls all fev configs")
     p.add_argument("--stage-dir", type=str, default="", help="Local fast temp dir on Colab VM")
     return p
@@ -344,6 +506,19 @@ def main(argv: list[str] | None = None) -> int:
                 **hf_res,
             },
             os.path.join(bench_out, "manifest.json"),
+        )
+
+    if args.mode in ("all", "gifteval"):
+        ge_res = download_gifteval_repo(bench_out, stage_root)
+        clean_res = build_gifteval_clean_pretrain_shards(
+            cfg,
+            out_pretrain_root=pretrain_out,
+            gifteval_dir=os.path.join(bench_out, "gift_eval"),
+            stage_root=stage_root,
+        )
+        _write_json_atomic(
+            {"updated_at": time.strftime("%Y-%m-%d %H:%M:%S"), "gift_eval": ge_res, "gifteval_clean_pretrain": clean_res},
+            os.path.join(bench_out, "gift_eval_manifest.json"),
         )
 
     shutil.rmtree(stage_root, ignore_errors=True)

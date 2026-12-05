@@ -19,6 +19,7 @@ dependencies = [
 tsfm-synth = "tsfm.synth.cli:main"
 tsfm-train = "tsfm.train.cli:main"
 tsfm-datasets = "tsfm.datasets_hub.cli:main"
+tsfm-eval-gift = "tsfm.eval.gift_eval_cli:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
