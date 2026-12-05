@@ -17,6 +17,7 @@ dependencies = [
 
 [project.scripts]
 tsfm-synth = "tsfm.synth.cli:main"
+tsfm-train = "tsfm.train.cli:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]

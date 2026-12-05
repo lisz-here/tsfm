@@ -1,0 +1,36 @@
+{
+  "presets": {
+    "smoke": {
+      "description": "本地 VS Code CPU 5秒全流程联调（验证 Stage 1 主干 -> Stage 2 协变量挂载与探针）",
+      "model_preset": "tiny",
+      "window_len": 256,
+      "max_tokens_per_series": 128,
+      "backbone": {"batch_size": 4, "grad_accum_steps": 1, "max_steps": 6, "warmup_steps": 2, "peak_lr": 1e-3, "log_every": 2, "val_every": 3, "val_batches": 2, "save_every": 6},
+      "adapter":  {"batch_size": 4, "grad_accum_steps": 1, "max_steps": 6, "warmup_steps": 2, "peak_lr": 1e-3, "log_every": 2, "val_every": 3, "val_batches": 2, "save_every": 6}
+    },
+    "tiny_l4": {
+      "description": "TimeH2O-Tiny (~6.1M) 快速从头预训练配方（单张 L4/T4 约 20~35 分钟跑完两阶段）",
+      "model_preset": "tiny",
+      "window_len": 2048,
+      "max_tokens_per_series": 512,
+      "backbone": {"batch_size": 64, "grad_accum_steps": 1, "max_steps": 5000, "warmup_steps": 300, "peak_lr": 1.5e-3, "log_every": 50, "val_every": 250, "val_batches": 20, "save_every": 500},
+      "adapter":  {"batch_size": 16, "grad_accum_steps": 2, "max_steps": 2000, "warmup_steps": 150, "peak_lr": 1.0e-3, "log_every": 50, "val_every": 200, "val_batches": 20, "save_every": 500}
+    },
+    "small_l4": {
+      "description": "TimeH2O-Small (~28.5M) 主力性价比配方（最契合 34 万组合成数据规模 + 单张 L4）",
+      "model_preset": "small",
+      "window_len": 2048,
+      "max_tokens_per_series": 512,
+      "backbone": {"batch_size": 32, "grad_accum_steps": 2, "max_steps": 10000, "warmup_steps": 500, "peak_lr": 1.0e-3, "log_every": 50, "val_every": 500, "val_batches": 24, "save_every": 1000},
+      "adapter":  {"batch_size": 8,  "grad_accum_steps": 4, "max_steps": 3000,  "warmup_steps": 200, "peak_lr": 8.0e-4, "log_every": 50, "val_every": 250, "val_batches": 24, "save_every": 500}
+    },
+    "base_108m": {
+      "description": "TimeH2O-Base (~108.5M, 24层完整版) 旗舰规模配方（建议 L4 大梯度累积或 A100）",
+      "model_preset": "base",
+      "window_len": 2048,
+      "max_tokens_per_series": 512,
+      "backbone": {"batch_size": 16, "grad_accum_steps": 4, "max_steps": 20000, "warmup_steps": 1000, "peak_lr": 6.0e-4, "log_every": 50, "val_every": 500, "val_batches": 24, "save_every": 1000},
+      "adapter":  {"batch_size": 4,  "grad_accum_steps": 8, "max_steps": 5000,  "warmup_steps": 300,  "peak_lr": 5.0e-4, "log_every": 50, "val_every": 250, "val_batches": 24, "save_every": 500}
+    }
+  }
+}
