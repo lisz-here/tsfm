@@ -11,6 +11,7 @@ import urllib.request
 import numpy as np
 
 from .converter import extract_real_windows_1d, flush_windows_to_shards
+from .gifteval_pretrain import selective_download_and_shard_gifteval_pretrain
 
 
 def _default_cfg_path() -> Path:
@@ -460,8 +461,15 @@ def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="Download Canonical Real Time-Series Pretrain & Benchmark Datasets to Drive")
     p.add_argument("--config", type=str, default=str(_default_cfg_path()))
     p.add_argument("--drive-root", type=str, required=True, help="Parent Drive dir (e.g. /content/drive/MyDrive) alongside timeh2o_synth_v1")
-    p.add_argument("--mode", type=str, default="all", choices=("all", "pretrain", "benchmarks", "gifteval"))
+    p.add_argument(
+        "--mode",
+        type=str,
+        default="all",
+        choices=("all", "pretrain", "benchmarks", "gifteval", "gifteval_pretrain"),
+    )
     p.add_argument("--tier", type=str, default="core", choices=("core", "full"), help="'core' pulls curated high-value suite; 'full' pulls all fev configs")
+    p.add_argument("--ge-max-gb", type=float, default=15.0, help="Download budget cap (GB) when pulling Salesforce/GiftEvalPretrain")
+    p.add_argument("--ge-max-subset-mb", type=float, default=800.0, help="Per-subset full-download threshold (MB) for GiftEvalPretrain")
     p.add_argument("--stage-dir", type=str, default="", help="Local fast temp dir on Colab VM")
     return p
 
@@ -519,6 +527,20 @@ def main(argv: list[str] | None = None) -> int:
         _write_json_atomic(
             {"updated_at": time.strftime("%Y-%m-%d %H:%M:%S"), "gift_eval": ge_res, "gifteval_clean_pretrain": clean_res},
             os.path.join(bench_out, "gift_eval_manifest.json"),
+        )
+
+    if args.mode in ("all", "gifteval_pretrain"):
+        ge_pt = selective_download_and_shard_gifteval_pretrain(
+            out_pretrain_root=pretrain_out,
+            stage_root=stage_root,
+            seq_len=int(cfg["seq_len"]),
+            stride=int(cfg["stride"]),
+            max_subset_mb=args.ge_max_subset_mb,
+            max_total_gb=args.ge_max_gb,
+        )
+        _write_json_atomic(
+            {"updated_at": time.strftime("%Y-%m-%d %H:%M:%S"), **ge_pt},
+            os.path.join(pretrain_out, "gifteval_pretrain_manifest.json"),
         )
 
     shutil.rmtree(stage_root, ignore_errors=True)

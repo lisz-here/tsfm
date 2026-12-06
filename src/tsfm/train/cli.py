@@ -131,6 +131,11 @@ def _run_single_phase(
         real_dirs = [os.path.abspath(d) for d in args.real_univariate_dirs] if args.real_univariate_dirs else None
     else:
         raw_dirs = [os.path.join(data_root, "multivariate_tcm")]
+        if args.real_multivariate_dirs:
+            for mvd in args.real_multivariate_dirs:
+                abs_mvd = os.path.abspath(mvd)
+                if os.path.isdir(abs_mvd) and any(fn.endswith(".pt") for fn in os.listdir(abs_mvd)):
+                    raw_dirs.append(abs_mvd)
         real_dirs = None
 
     if rank == 0:
@@ -223,7 +228,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--data-root", type=str, required=True, help="Root dir containing univariate_kernelsynth / univariate_tsi / multivariate_tcm")
     p.add_argument("--save-root", type=str, required=True, help="Persistent checkpoint directory (e.g. Google Drive)")
     p.add_argument("--local-cache", type=str, default="auto", help="Local SSD shard cache dir ('auto' uses /content/local_synth_cache on Colab, 'none' disables)")
-    p.add_argument("--real-univariate-dirs", nargs="*", default=[], help="Optional real time-series shard dirs for TSMixup & Stage 2 annealing")
+    p.add_argument("--real-univariate-dirs", nargs="*", default=[], help="Optional real univariate shard dirs for TSMixup & Stage 2 annealing")
+    p.add_argument("--real-multivariate-dirs", nargs="*", default=[], help="Optional real multivariate/covariate shard dirs (e.g. from GiftEvalPretrain) for adapter phase")
     p.add_argument("--init-ckpt", type=str, default="", help="Pretrained Stage-1 backbone checkpoint path for Stage-2 annealing or adapter")
     p.add_argument("--warmstart-adapter-ckpt", type=str, default="", help="Optional Stage-1 adapter checkpoint to warm-start variate_attn weights")
     p.add_argument("--curriculum", type=str, default="", choices=("", "two_stage", "anneal_only"))

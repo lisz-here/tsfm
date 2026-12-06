@@ -42,6 +42,7 @@ WORK_ROOT="${WORK_ROOT:-$REPO_ROOT/workspace}"
 STAGES="${STAGES:-synth datasets pretrain anneal eval}"
 SYNTH_PRESET="${SYNTH_PRESET:-auto}"
 DATASETS_TIER="${DATASETS_TIER:-core}"
+GIFTEVAL_PRETRAIN_MAX_GB="${GIFTEVAL_PRETRAIN_MAX_GB:-15.0}"
 TRAIN_PRESET="${TRAIN_PRESET:-server_24g}"
 ANNEAL_PRESET="${ANNEAL_PRESET:-server_anneal_24g}"
 BACKBONE_STEPS="${BACKBONE_STEPS:-0}"
@@ -97,6 +98,8 @@ fi
 
 SYNTH_DIR="$WORK_ROOT/timeh2o_synth_v1"
 REAL_CLEAN_DIR="$WORK_ROOT/timeh2o_real_pretrain_v1/tsfm_shards_univariate_gifteval_clean"
+GE_PT_UNI_DIR="$WORK_ROOT/timeh2o_real_pretrain_v1/gifteval_pretrain_univariate"
+GE_PT_MV_DIR="$WORK_ROOT/timeh2o_real_pretrain_v1/gifteval_pretrain_multivariate"
 GIFT_EVAL_DIR="$WORK_ROOT/timeh2o_benchmarks_v1/gift_eval"
 STAGE1_SAVE="$WORK_ROOT/runs/stage1_${TRAIN_PRESET}"
 STAGE2_SAVE="$WORK_ROOT/runs/stage2_${ANNEAL_PRESET}"
@@ -120,11 +123,12 @@ for stage in $STAGES; do
                 --out-dir "$SYNTH_DIR"
             ;;
         datasets)
-            echo ">>> [Stage: datasets] 下载公开预训练集、GIFT-Eval 并生成无泄漏真实分片 -> $WORK_ROOT"
+            echo ">>> [Stage: datasets] 下载公开预训练集、精选 GiftEvalPretrain (${GIFTEVAL_PRETRAIN_MAX_GB}GB) 与 GIFT-Eval -> $WORK_ROOT"
             python3 -u -m tsfm.datasets_hub.cli \
                 --drive-root "$WORK_ROOT" \
                 --mode all \
-                --tier "$DATASETS_TIER"
+                --tier "$DATASETS_TIER" \
+                --ge-max-gb "$GIFTEVAL_PRETRAIN_MAX_GB"
             ;;
         pretrain)
             echo ">>> [Stage: pretrain] Stage-1 纯合成底座预训练 ($TRAIN_PRESET) -> $STAGE1_SAVE"
@@ -144,11 +148,19 @@ for stage in $STAGES; do
             if [ -f "$STAGE1_SAVE/adapter/ckpt_best.pt" ]; then
                 WARM_ARG=(--warmstart-adapter-ckpt "$STAGE1_SAVE/adapter/ckpt_best.pt")
             fi
+            REAL_UNI_DIRS=()
+            [ -d "$REAL_CLEAN_DIR" ] && REAL_UNI_DIRS+=("$REAL_CLEAN_DIR")
+            [ -d "$GE_PT_UNI_DIR" ] && REAL_UNI_DIRS+=("$GE_PT_UNI_DIR")
+            REAL_MV_ARG=()
+            if [ -d "$GE_PT_MV_DIR" ]; then
+                REAL_MV_ARG=(--real-multivariate-dirs "$GE_PT_MV_DIR")
+            fi
             $TRAIN_LAUNCHER \
                 --preset "$ANNEAL_PRESET" \
                 --phase both \
                 --data-root "$SYNTH_DIR" \
-                --real-univariate-dirs "$REAL_CLEAN_DIR" \
+                --real-univariate-dirs "${REAL_UNI_DIRS[@]}" \
+                "${REAL_MV_ARG[@]}" \
                 --init-ckpt "$STAGE1_SAVE/backbone/ckpt_best.pt" \
                 --save-root "$STAGE2_SAVE" \
                 --local-cache none \
