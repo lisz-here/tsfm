@@ -9,7 +9,7 @@
 
 ---
 
-## 方式一：普通 Linux GPU 服务器（单卡 / 多卡 DDP，断开 SSH 离线运行）
+## 方式一：内部 Linux GPU 服务器（单卡 / 多卡 DDP）
 
 ### 1. 环境一键初始化
 ```bash
@@ -18,14 +18,14 @@ cd tsfm
 bash scripts/setup_server.sh
 ```
 
-### 2. 无人值守全链路一键开跑（支持断开 SSH 关本地电脑）
+### 2. 后台一键跑通全链路（合成 -> 下数据 -> 预训练 -> 真实退火 -> GIFT-Eval 打榜）
 ```bash
-# 实验室常驻服务器（单卡或多卡自动识别，大于1张卡自动启用 torchrun DDP）：
+# 使用全部空闲卡（大于 1 张卡自动启用 torchrun DDP）：
 nohup bash scripts/run_server_pipeline.sh > pipeline.log 2>&1 &
 tail -f pipeline.log
 
-# 国内按量计费租卡服务器（如 AutoDL：指定大容量数据盘 + 开启 HF 国内镜像 + 跑完自动关机省钱）：
-WORK_ROOT=/root/autodl-tmp/tsfm_work USE_HF_MIRROR=1 AUTO_POWEROFF=1 \
+# 多人共用服务器时，指定空闲卡号（例如只用 2,3 号卡跑 102M 旗舰版）：
+CUDA_VISIBLE_DEVICES=2,3 TRAIN_PRESET=base_ddp \
 nohup bash scripts/run_server_pipeline.sh > pipeline.log 2>&1 &
 ```
 

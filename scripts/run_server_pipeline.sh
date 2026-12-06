@@ -1,51 +1,39 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# TSFM (TimeH2O) 普通 Linux 服务器全链路无人值守训练与打榜脚本
+# TSFM (TimeH2O) 内部 GPU 服务器全链路训练与 GIFT-Eval 评测脚本
 #
-# 特性:
-#   - 自动检测单卡 / 多卡 (NUM_GPUS > 1 自动启用 torchrun DDP 分布式加速)
-#   - 支持通过环境变量自由组合阶段、指定数据盘目录 (如 AutoDL 的 /root/autodl-tmp)
-#   - 支持国内服务器开启 HF 镜像 (USE_HF_MIRROR=1) 与跑完自动关机停费 (AUTO_POWEROFF=1)
+# 常用用法:
+#   1) 默认使用全部可见 GPU 后台运行全流程:
+#      nohup bash scripts/run_server_pipeline.sh > pipeline.log 2>&1 &
 #
-# 常用启动示例:
-#   1) 后台一键跑全流程 (断开 SSH / 关电脑不中断):
-#      nohup bash scripts/run_server_pipeline.sh > train_pipeline.log 2>&1 &
-#      tail -f train_pipeline.log
+#   2) 多人共用服务器时，指定空闲显卡 (如 2,3 号卡，自动启用 2 卡 DDP):
+#      CUDA_VISIBLE_DEVICES=2,3 nohup bash scripts/run_server_pipeline.sh > pipeline.log 2>&1 &
 #
-#   2) 国内 AutoDL (数据放数据盘 + 开 HF 镜像 + 跑完自动关机省钱):
-#      WORK_ROOT=/root/autodl-tmp/tsfm_work USE_HF_MIRROR=1 AUTO_POWEROFF=1 \
-#      nohup bash scripts/run_server_pipeline.sh > train.log 2>&1 &
-#
-#   3) 只跑训练+退火+评测 (已有数据):
-#      STAGES="pretrain anneal eval" bash scripts/run_server_pipeline.sh
+#   3) 仅运行指定阶段 (可选: synth datasets pretrain anneal eval):
+#      CUDA_VISIBLE_DEVICES=0 STAGES="pretrain anneal eval" bash scripts/run_server_pipeline.sh
 # ==============================================================================
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$REPO_ROOT"
 
-# ---- 可配置环境变量 ----
 WORK_ROOT="${WORK_ROOT:-$REPO_ROOT/workspace}"
 STAGES="${STAGES:-synth datasets pretrain anneal eval}"
-SYNTH_PRESET="${SYNTH_PRESET:-auto}"               # smoke | standard | a100 | auto
-TRAIN_PRESET="${TRAIN_PRESET:-server_24g}"         # tiny_l4 | server_24g (29M) | base_ddp (102M)
+SYNTH_PRESET="${SYNTH_PRESET:-auto}"               # standard | a100 | auto
+TRAIN_PRESET="${TRAIN_PRESET:-server_24g}"         # server_24g (29M) | base_ddp (102M)
 ANNEAL_PRESET="${ANNEAL_PRESET:-server_anneal_24g}"
-EVAL_SCOPE="${EVAL_SCOPE:-short}"                  # quick | short (55 tasks) | all (97 tasks)
-USE_COMPILE="${USE_COMPILE:-1}"                    # 服务器多核 CPU 默认开启 torch.compile 加速
-USE_HF_MIRROR="${USE_HF_MIRROR:-0}"                # 国内服务器设为 1 自动走 hf-mirror.com
-AUTO_POWEROFF="${AUTO_POWEROFF:-0}"                # 按量计费租卡设为 1，全部完成后自动 shutdown -h now
-
-if [ "$USE_HF_MIRROR" = "1" ]; then
-    export HF_ENDPOINT="https://hf-mirror.com"
-    echo "[Mirror] HF_ENDPOINT=$HF_ENDPOINT"
-fi
+EVAL_SCOPE="${EVAL_SCOPE:-short}"                  # quick | short (55) | all (97)
+USE_COMPILE="${USE_COMPILE:-1}"
 
 export GIFT_EVAL_REPO="$REPO_ROOT/external/gift-eval"
 export PYTHONUNBUFFERED=1
 
-# 自动检测可用 GPU 数量
+# 优先按 CUDA_VISIBLE_DEVICES 统计分配给当前任务的卡数，避免多人共用服务器误占满全机
 if [ -z "${NUM_GPUS:-}" ]; then
-    if command -v nvidia-smi >/dev/null 2>&1; then
+    if [ -n "${CUDA_VISIBLE_DEVICES:-}" ]; then
+        IFS=',' read -ra _DEV_ARR <<< "$CUDA_VISIBLE_DEVICES"
+        NUM_GPUS="${#_DEV_ARR[@]}"
+    elif command -v nvidia-smi >/dev/null 2>&1; then
         NUM_GPUS=$(nvidia-smi -L | wc -l | tr -d ' ')
     else
         NUM_GPUS=0
@@ -58,6 +46,11 @@ else
     TRAIN_LAUNCHER="python3 -u -m tsfm.train.cli"
 fi
 
+COMPILE_FLAG=""
+if [ "$USE_COMPILE" = "1" ] && [ "$NUM_GPUS" -ge 1 ]; then
+    COMPILE_FLAG="--compile"
+fi
+
 SYNTH_DIR="$WORK_ROOT/timeh2o_synth_v1"
 REAL_CLEAN_DIR="$WORK_ROOT/timeh2o_real_pretrain_v1/tsfm_shards_univariate_gifteval_clean"
 GIFT_EVAL_DIR="$WORK_ROOT/timeh2o_benchmarks_v1/gift_eval"
@@ -67,14 +60,9 @@ EVAL_OUT="$WORK_ROOT/eval_results/gift_eval"
 
 mkdir -p "$WORK_ROOT"
 echo "=========================================================="
-echo " TSFM Server Pipeline | GPUs=$NUM_GPUS | WORK_ROOT=$WORK_ROOT"
+echo " TSFM Lab Server Pipeline | GPUs=$NUM_GPUS | WORK_ROOT=$WORK_ROOT"
 echo " Stages: $STAGES"
 echo "=========================================================="
-
-COMPILE_FLAG=""
-if [ "$USE_COMPILE" = "1" ] && [ "$NUM_GPUS" -ge 1 ]; then
-    COMPILE_FLAG="--compile"
-fi
 
 for stage in $STAGES; do
     case "$stage" in
@@ -101,7 +89,7 @@ for stage in $STAGES; do
                 --save-root "$STAGE1_SAVE" \
                 --local-cache none \
                 --resume auto \
-                --max-minutes 10000 \
+                --max-minutes 999999 \
                 $COMPILE_FLAG
             ;;
         anneal)
@@ -119,7 +107,7 @@ for stage in $STAGES; do
                 --save-root "$STAGE2_SAVE" \
                 --local-cache none \
                 --resume auto \
-                --max-minutes 10000 \
+                --max-minutes 999999 \
                 $WARM_ARG \
                 $COMPILE_FLAG
             ;;
@@ -149,10 +137,4 @@ for stage in $STAGES; do
     esac
 done
 
-echo "✅ 全部指定阶段执行完毕！结果保存在: $WORK_ROOT"
-
-if [ "$AUTO_POWEROFF" = "1" ]; then
-    echo "🔌 AUTO_POWEROFF=1 已开启，10 秒后自动执行系统关机以停止计费..."
-    sleep 10
-    sudo poweroff || shutdown -h now || true
-fi
+echo "✅ 全部阶段执行完毕！权重与评测报告位于: $WORK_ROOT"
