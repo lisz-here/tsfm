@@ -9,6 +9,9 @@ dist/
 .pytest_cache/
 .ruff_cache/
 
+# Environment config (keep .env.example tracked, ignore machine-local .env)
+.env
+
 # Virtual environments
 .venv/
 venv/

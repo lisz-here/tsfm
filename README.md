@@ -11,22 +11,18 @@
 
 ## 方式一：内部 Linux GPU 服务器（单卡 / 多卡 DDP）
 
-### 1. 环境一键初始化
+### 1. 环境一键初始化（自动生成根目录 `.env`）
 ```bash
 git clone https://github.com/lisz-here/tsfm.git
 cd tsfm
 bash scripts/setup_server.sh
 ```
 
-### 2. 后台一键跑通全链路（合成 -> 下数据 -> 预训练 -> 真实退火 -> GIFT-Eval 打榜）
+### 2. 编辑根目录 `.env` 并后台启动
+直接在 `.env` 中配置空闲卡号（`CUDA_VISIBLE_DEVICES=0,1`）、数据盘路径（`WORK_ROOT=/data/tsfm`）、模型规模（`TRAIN_PRESET=server_24g` 或 `base_ddp`）与要执行的阶段（`STAGES`），然后一行启动：
 ```bash
-# 使用全部空闲卡（大于 1 张卡自动启用 torchrun DDP）：
 nohup bash scripts/run_server_pipeline.sh > pipeline.log 2>&1 &
 tail -f pipeline.log
-
-# 多人共用服务器时，指定空闲卡号（例如只用 2,3 号卡跑 102M 旗舰版）：
-CUDA_VISIBLE_DEVICES=2,3 TRAIN_PRESET=base_ddp \
-nohup bash scripts/run_server_pipeline.sh > pipeline.log 2>&1 &
 ```
 
 ### 3. 分阶段单独调用 CLI（精细调参）

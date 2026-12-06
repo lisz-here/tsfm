@@ -1,34 +1,72 @@
 #!/usr/bin/env bash
 # ==============================================================================
 # TSFM (TimeH2O) 内部 GPU 服务器全链路训练与 GIFT-Eval 评测脚本
+# 所有日常参数均可在仓库根目录 `.env` 中配置！
 #
-# 常用用法:
-#   1) 默认使用全部可见 GPU 后台运行全流程:
+# 用法:
+#   1) 按 .env 配置直接后台启动:
 #      nohup bash scripts/run_server_pipeline.sh > pipeline.log 2>&1 &
 #
-#   2) 多人共用服务器时，指定空闲显卡 (如 2,3 号卡，自动启用 2 卡 DDP):
-#      CUDA_VISIBLE_DEVICES=2,3 nohup bash scripts/run_server_pipeline.sh > pipeline.log 2>&1 &
-#
-#   3) 仅运行指定阶段 (可选: synth datasets pretrain anneal eval):
-#      CUDA_VISIBLE_DEVICES=0 STAGES="pretrain anneal eval" bash scripts/run_server_pipeline.sh
+#   2) 临时单次覆盖某项参数 (命令行环境变量优先级高于 .env):
+#      STAGES="eval" EVAL_SCOPE="all" bash scripts/run_server_pipeline.sh
 # ==============================================================================
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$REPO_ROOT"
 
+if [ ! -f "$REPO_ROOT/.env" ] && [ -f "$REPO_ROOT/.env.example" ]; then
+    cp "$REPO_ROOT/.env.example" "$REPO_ROOT/.env"
+    echo "[Init] 已从 .env.example 自动生成默认 .env"
+fi
+
+# 加载根目录 .env，同时保留命令行临时传入的同名环境变量优先级
+if [ -f "$REPO_ROOT/.env" ]; then
+    while IFS= read -r line || [ -n "$line" ]; do
+        line="${line%%#*}"
+        line="${line#"${line%%[![:space:]]*}"}"
+        line="${line%"${line##*[![:space:]]}"}"
+        [ -z "$line" ] && continue
+        key="${line%%=*}"
+        val="${line#*=}"
+        key="${key//[[:space:]]/}"
+        val="${val#\"}"; val="${val%\"}"
+        val="${val#\'}"; val="${val%\'}"
+        if [ -z "${!key+x}" ]; then
+            export "$key=$val"
+        fi
+    done < "$REPO_ROOT/.env"
+fi
+
 WORK_ROOT="${WORK_ROOT:-$REPO_ROOT/workspace}"
 STAGES="${STAGES:-synth datasets pretrain anneal eval}"
-SYNTH_PRESET="${SYNTH_PRESET:-auto}"               # standard | a100 | auto
-TRAIN_PRESET="${TRAIN_PRESET:-server_24g}"         # server_24g (29M) | base_ddp (102M)
+SYNTH_PRESET="${SYNTH_PRESET:-auto}"
+DATASETS_TIER="${DATASETS_TIER:-core}"
+TRAIN_PRESET="${TRAIN_PRESET:-server_24g}"
 ANNEAL_PRESET="${ANNEAL_PRESET:-server_anneal_24g}"
-EVAL_SCOPE="${EVAL_SCOPE:-short}"                  # quick | short (55) | all (97)
+BACKBONE_STEPS="${BACKBONE_STEPS:-0}"
+ADAPTER_STEPS="${ADAPTER_STEPS:-0}"
+NUM_WORKERS="${NUM_WORKERS:--1}"
 USE_COMPILE="${USE_COMPILE:-1}"
+EVAL_SCOPE="${EVAL_SCOPE:-short}"
+EVAL_BATCH_SIZE="${EVAL_BATCH_SIZE:-64}"
+
+# 若 .env 中 CUDA_VISIBLE_DEVICES 留空，则 unset 以使用全部可见 GPU；若填了卡号则精准导出
+if [ -z "${CUDA_VISIBLE_DEVICES:-}" ]; then
+    unset CUDA_VISIBLE_DEVICES || true
+else
+    export CUDA_VISIBLE_DEVICES
+fi
+
+if [ -z "${HF_ENDPOINT:-}" ]; then
+    unset HF_ENDPOINT || true
+else
+    export HF_ENDPOINT
+fi
 
 export GIFT_EVAL_REPO="$REPO_ROOT/external/gift-eval"
 export PYTHONUNBUFFERED=1
 
-# 优先按 CUDA_VISIBLE_DEVICES 统计分配给当前任务的卡数，避免多人共用服务器误占满全机
 if [ -z "${NUM_GPUS:-}" ]; then
     if [ -n "${CUDA_VISIBLE_DEVICES:-}" ]; then
         IFS=',' read -ra _DEV_ARR <<< "$CUDA_VISIBLE_DEVICES"
@@ -46,9 +84,15 @@ else
     TRAIN_LAUNCHER="python3 -u -m tsfm.train.cli"
 fi
 
-COMPILE_FLAG=""
+EXTRA_TRAIN_ARGS=(--num-workers "$NUM_WORKERS")
+if [ "$BACKBONE_STEPS" -gt 0 ]; then
+    EXTRA_TRAIN_ARGS+=(--backbone-steps "$BACKBONE_STEPS")
+fi
+if [ "$ADAPTER_STEPS" -gt 0 ]; then
+    EXTRA_TRAIN_ARGS+=(--adapter-steps "$ADAPTER_STEPS")
+fi
 if [ "$USE_COMPILE" = "1" ] && [ "$NUM_GPUS" -ge 1 ]; then
-    COMPILE_FLAG="--compile"
+    EXTRA_TRAIN_ARGS+=(--compile)
 fi
 
 SYNTH_DIR="$WORK_ROOT/timeh2o_synth_v1"
@@ -60,7 +104,9 @@ EVAL_OUT="$WORK_ROOT/eval_results/gift_eval"
 
 mkdir -p "$WORK_ROOT"
 echo "=========================================================="
-echo " TSFM Lab Server Pipeline | GPUs=$NUM_GPUS | WORK_ROOT=$WORK_ROOT"
+echo " TSFM Lab Server Pipeline (.env loaded)"
+echo " GPUs=$NUM_GPUS (${CUDA_VISIBLE_DEVICES:-all}) | WORK_ROOT=$WORK_ROOT"
+echo " Preset: train=$TRAIN_PRESET | anneal=$ANNEAL_PRESET | eval=$EVAL_SCOPE"
 echo " Stages: $STAGES"
 echo "=========================================================="
 
@@ -78,7 +124,7 @@ for stage in $STAGES; do
             python3 -u -m tsfm.datasets_hub.cli \
                 --drive-root "$WORK_ROOT" \
                 --mode all \
-                --tier core
+                --tier "$DATASETS_TIER"
             ;;
         pretrain)
             echo ">>> [Stage: pretrain] Stage-1 纯合成底座预训练 ($TRAIN_PRESET) -> $STAGE1_SAVE"
@@ -90,13 +136,13 @@ for stage in $STAGES; do
                 --local-cache none \
                 --resume auto \
                 --max-minutes 999999 \
-                $COMPILE_FLAG
+                "${EXTRA_TRAIN_ARGS[@]}"
             ;;
         anneal)
             echo ">>> [Stage: anneal] Stage-2 公开真实数据退火精调 ($ANNEAL_PRESET) -> $STAGE2_SAVE"
-            WARM_ARG=""
+            WARM_ARG=()
             if [ -f "$STAGE1_SAVE/adapter/ckpt_best.pt" ]; then
-                WARM_ARG="--warmstart-adapter-ckpt $STAGE1_SAVE/adapter/ckpt_best.pt"
+                WARM_ARG=(--warmstart-adapter-ckpt "$STAGE1_SAVE/adapter/ckpt_best.pt")
             fi
             $TRAIN_LAUNCHER \
                 --preset "$ANNEAL_PRESET" \
@@ -108,8 +154,8 @@ for stage in $STAGES; do
                 --local-cache none \
                 --resume auto \
                 --max-minutes 999999 \
-                $WARM_ARG \
-                $COMPILE_FLAG
+                "${WARM_ARG[@]}" \
+                "${EXTRA_TRAIN_ARGS[@]}"
             ;;
         eval)
             echo ">>> [Stage: eval] 运行官方 GIFT-Eval 零样本打榜 ($EVAL_SCOPE) -> $EVAL_OUT"
@@ -128,6 +174,7 @@ for stage in $STAGES; do
                 --gift-eval-dir "$GIFT_EVAL_DIR" \
                 --out-dir "$EVAL_OUT" \
                 --scope "$EVAL_SCOPE" \
+                --batch-size "$EVAL_BATCH_SIZE" \
                 --models "${MODELS_LIST[@]}"
             ;;
         *)

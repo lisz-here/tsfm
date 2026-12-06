@@ -33,7 +33,11 @@ else
 fi
 pip install -q --no-deps -e "$REPO_ROOT/external/gift-eval"
 
-echo "=== [4/4] 可编辑模式注册本地 tsfm 包 ==="
+echo "=== [4/4] 可编辑模式注册本地 tsfm 包并生成默认 .env ==="
 pip install -q --no-deps -e "$REPO_ROOT"
+if [ ! -f "$REPO_ROOT/.env" ] && [ -f "$REPO_ROOT/.env.example" ]; then
+    cp "$REPO_ROOT/.env.example" "$REPO_ROOT/.env"
+    echo "已自动初始化根目录配置文件: $REPO_ROOT/.env"
+fi
 
-echo "✅ 服务器环境初始化完成！可直接运行: bash scripts/run_server_pipeline.sh"
+echo "✅ 服务器环境初始化完成！请按需编辑 .env 后运行: bash scripts/run_server_pipeline.sh"
