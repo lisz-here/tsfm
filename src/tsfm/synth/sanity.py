@@ -57,9 +57,13 @@ def run_benchmark_and_sanity_plot(
     )
 
     if save_plot_path:
-        import matplotlib
-        matplotlib.use("Agg")
-        import matplotlib.pyplot as plt
+        try:
+            import matplotlib
+            matplotlib.use("Agg")
+            import matplotlib.pyplot as plt
+        except ImportError:
+            print("[Sanity Plot] matplotlib not installed; skipping plot generation.", flush=True)
+            return {"kernelsynth_seq_s": rate_ks, "tsi_seq_s": rate_tsi, "tcm_graph_s": rate_tcm}
 
         os.makedirs(os.path.dirname(os.path.abspath(save_plot_path)), exist_ok=True)
         fig, axes = plt.subplots(2, 2, figsize=(14, 7))

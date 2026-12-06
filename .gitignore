@@ -17,8 +17,11 @@ env/
 # Local data / outputs / temp shards (root-anchored so src/tsfm/data/ stays tracked!)
 /data/
 /outputs/
+/workspace/
+/external/
 /tmp_*/
 /staging_shards/
+*.log
 *.pt
 *.safetensors
 *.parquet

@@ -34,12 +34,37 @@
       "adapter":  {"batch_size": 4,  "grad_accum_steps": 8, "max_steps": 1000, "warmup_steps": 80,  "peak_lr": 4.0e-4, "min_lr_ratio": 0.02, "log_every": 25, "val_every": 200, "val_batches": 24, "save_every": 500}
     },
     "base_108m": {
-      "description": "TimeH2O-Base (~108.5M, 24层完整版) 旗舰规模配方（建议 L4 大梯度累积或 A100）",
+      "description": "TimeH2O-Base (~102M, 24层完整版) 单卡梯度累积配方",
       "model_preset": "base",
       "window_len": 2048,
       "max_tokens_per_series": 512,
       "backbone": {"batch_size": 16, "grad_accum_steps": 4, "max_steps": 20000, "warmup_steps": 1000, "peak_lr": 6.0e-4, "log_every": 50, "val_every": 500, "val_batches": 24, "save_every": 1000},
       "adapter":  {"batch_size": 4,  "grad_accum_steps": 8, "max_steps": 5000,  "warmup_steps": 300,  "peak_lr": 5.0e-4, "log_every": 50, "val_every": 250, "val_batches": 24, "save_every": 500}
+    },
+    "server_24g": {
+      "description": "普通 Linux 服务器 24GB+ 显卡专属高吞吐配方 (适配单卡/多卡 RTX 3090 / 4090 / A10 / L40S)",
+      "model_preset": "small",
+      "window_len": 2048,
+      "max_tokens_per_series": 512,
+      "backbone": {"batch_size": 64, "grad_accum_steps": 1, "num_workers": 4, "max_steps": 8000, "warmup_steps": 400, "peak_lr": 1.0e-3, "log_every": 50, "val_every": 500, "val_batches": 24, "save_every": 1000},
+      "adapter":  {"batch_size": 16, "grad_accum_steps": 2, "num_workers": 4, "max_steps": 2500, "warmup_steps": 150, "peak_lr": 8.0e-4, "log_every": 50, "val_every": 250, "val_batches": 24, "save_every": 500}
+    },
+    "server_anneal_24g": {
+      "description": "普通 Linux 服务器 Stage-2 公开真实数据退火配方 (24GB+ 显卡高速退火)",
+      "model_preset": "small",
+      "curriculum_mode": "anneal_only",
+      "window_len": 2048,
+      "max_tokens_per_series": 512,
+      "backbone": {"batch_size": 64, "grad_accum_steps": 1, "num_workers": 4, "max_steps": 2000, "warmup_steps": 100, "peak_lr": 3.0e-4, "min_lr_ratio": 0.01, "log_every": 25, "val_every": 250, "val_batches": 24, "save_every": 500},
+      "adapter":  {"batch_size": 16, "grad_accum_steps": 2, "num_workers": 4, "max_steps": 1500, "warmup_steps": 80,  "peak_lr": 4.0e-4, "min_lr_ratio": 0.02, "log_every": 25, "val_every": 200, "val_batches": 24, "save_every": 500}
+    },
+    "base_ddp": {
+      "description": "多卡服务器 (2~8x 4090/A100) 102M 旗舰规模 DDP 分布式预训练配方",
+      "model_preset": "base",
+      "window_len": 2048,
+      "max_tokens_per_series": 512,
+      "backbone": {"batch_size": 32, "grad_accum_steps": 1, "num_workers": 6, "max_steps": 15000, "warmup_steps": 800, "peak_lr": 8.0e-4, "log_every": 50, "val_every": 500, "val_batches": 24, "save_every": 1000},
+      "adapter":  {"batch_size": 8,  "grad_accum_steps": 2, "num_workers": 4, "max_steps": 4000,  "warmup_steps": 250, "peak_lr": 5.0e-4, "log_every": 50, "val_every": 250, "val_batches": 24, "save_every": 500}
     }
   }
 }

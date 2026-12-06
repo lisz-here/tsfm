@@ -103,11 +103,22 @@ def _canonical_gifteval_key(ds_name: str, ds_freq: str, term: str) -> str:
     return f"{base}/{sub}/{term}"
 
 
-def _load_official_seasonal_naive_table(gift_eval_repo_dir: str = "/content/gift-eval") -> dict[str, tuple[float, float]]:
-    """Load precomputed `(sn_crps, sn_mase)` from `/content/gift-eval/results/seasonal_naive/all_results.csv` if present."""
+def _load_official_seasonal_naive_table(gift_eval_repo_dir: str = "") -> dict[str, tuple[float, float]]:
+    """Load precomputed `(sn_crps, sn_mase)` from official `gift-eval/results/seasonal_naive/all_results.csv`."""
     table: dict[str, tuple[float, float]] = {}
-    results_root = os.path.join(gift_eval_repo_dir, "results")
-    if not os.path.isdir(results_root):
+    candidates = [
+        gift_eval_repo_dir,
+        os.environ.get("GIFT_EVAL_REPO", ""),
+        os.path.abspath("external/gift-eval"),
+        os.path.abspath("../gift-eval"),
+        "/content/gift-eval",
+    ]
+    results_root = ""
+    for cand in candidates:
+        if cand and os.path.isdir(os.path.join(cand, "results")):
+            results_root = os.path.join(cand, "results")
+            break
+    if not results_root:
         return table
 
     csv_cand = None

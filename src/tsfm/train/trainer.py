@@ -8,7 +8,10 @@ import shutil
 import time
 from typing import Any
 import torch
+import torch.distributed as dist
+from torch.nn.parallel import DistributedDataParallel as DDP
 from torch.utils.data import DataLoader
+from torch.utils.data.distributed import DistributedSampler
 
 from tsfm.data.dataset import TimeH2OMMapDataset
 from tsfm.models import TimeH2OConfig, TimeH2OModel
@@ -92,32 +95,48 @@ class TimeH2OTrainer:
         save_dir: str,
         stage_dir: str,
         device: torch.device,
+        rank: int = 0,
+        world_size: int = 1,
+        local_rank: int = 0,
     ) -> None:
-        self.model = model.to(device)
+        self.raw_model = model.to(device)
+        self.model: torch.nn.Module = self.raw_model
         self.tcfg = tcfg
         self.train_ds = train_ds
         self.val_ds = val_ds
         self.save_dir = save_dir
         self.stage_dir = stage_dir
         self.device = device
+        self.rank = rank
+        self.world_size = world_size
+        self.local_rank = local_rank
+        self.is_main = rank == 0
 
-        param_stats = self.model.configure_trainable_phase(
+        param_stats = self.raw_model.configure_trainable_phase(
             phase=tcfg.phase,
             backbone_lr_mult=tcfg.backbone_lr_mult,
         )
-        print(
-            f"[Model | {tcfg.model_preset} | phase={tcfg.phase}] "
-            f"total={param_stats['total_params']/1e6:.2f}M | trainable={param_stats['trainable_params']/1e6:.2f}M",
-            flush=True,
-        )
+        if self.is_main:
+            print(
+                f"[Model | {tcfg.model_preset} | phase={tcfg.phase} | world_size={world_size}] "
+                f"total={param_stats['total_params']/1e6:.2f}M | trainable={param_stats['trainable_params']/1e6:.2f}M",
+                flush=True,
+            )
 
         self.optimizer = self._build_optimizer()
         self.amp_dtype, use_scaler = _select_amp_dtype(device)
         self.scaler = torch.amp.GradScaler("cuda", enabled=use_scaler)
-        self.raw_model = model
         if tcfg.use_compile and device.type == "cuda":
-            print("[Compile] Enabling torch.compile(dynamic=True) model wrapper...", flush=True)
-            self.model = torch.compile(self.raw_model, dynamic=True)
+            if self.is_main:
+                print("[Compile] Enabling torch.compile(dynamic=True) model wrapper...", flush=True)
+            self.model = torch.compile(self.model, dynamic=True)
+        if world_size > 1:
+            # Multi-scale patch stems only activate 1 patch_size per step -> find_unused_parameters=True
+            self.model = DDP(
+                self.model,
+                device_ids=[local_rank] if device.type == "cuda" else None,
+                find_unused_parameters=True,
+            )
         self.step = 0
         self.best_val_loss = float("inf")
         self.history: list[dict[str, Any]] = []
@@ -127,7 +146,7 @@ class TimeH2OTrainer:
         adapter_decay, adapter_nodecay = [], []
         trunk_decay, trunk_nodecay = [], []
 
-        for name, p in self.model.named_parameters():
+        for name, p in self.raw_model.named_parameters():
             if not p.requires_grad:
                 continue
             is_adapter = ("variate_attn" in name) or ("role_emb" in name)
@@ -194,9 +213,11 @@ class TimeH2OTrainer:
             self.best_val_loss = float(ckpt.get("best_val_loss", float("inf")))
             self.history = list(ckpt.get("history", []))
             self.train_history = list(ckpt.get("train_history", []))
-            print(f"[Resume] Restored full training state from {ckpt_path} at step={self.step}", flush=True)
+            if self.is_main:
+                print(f"[Resume] Restored full training state from {ckpt_path} at step={self.step}", flush=True)
         else:
-            print(f"[Init] Loaded pretrained weights from {ckpt_path} for phase='{self.tcfg.phase}'", flush=True)
+            if self.is_main:
+                print(f"[Init] Loaded pretrained weights from {ckpt_path} for phase='{self.tcfg.phase}'", flush=True)
 
     def load_adapter_warmstart(self, adapter_ckpt_path: str) -> None:
         """Overlay ONLY adapter parameters (`variate_attn` & `role_emb`) onto an already-loaded annealed trunk."""
@@ -210,9 +231,12 @@ class TimeH2OTrainer:
                 cur_state[k_clean] = v
                 copied += 1
         self.raw_model.load_state_dict(cur_state, strict=True)
-        print(f"[Warmstart] Overlaid {copied} adapter tensors from {adapter_ckpt_path} onto annealed trunk", flush=True)
+        if self.is_main:
+            print(f"[Warmstart] Overlaid {copied} adapter tensors from {adapter_ckpt_path} onto annealed trunk", flush=True)
 
     def save_checkpoint(self, filename: str) -> None:
+        if not self.is_main:
+            return
         payload = {
             "step": self.step,
             "model_config": self.raw_model.cfg.to_dict(),
@@ -226,31 +250,32 @@ class TimeH2OTrainer:
         }
         _atomic_save_ckpt(payload, self.stage_dir, self.save_dir, filename)
 
-    def _sample_patch_and_split(self, raw_len: int) -> tuple[int, int, int, int]:
+    def _sample_patch_and_split(self, raw_len: int, sync_key: int) -> tuple[int, int, int, int]:
         """
-        Choose `patch_size` P in `{2, 4, 8, 16}` and slice `(start, eff_len, ctx_len)`
-        so `eff_len // P <= max_tokens_per_series` and `ctx_len` is a random multiple of `P`.
+        Choose `patch_size` P in `{2, 4, 8, 16}` deterministically from `sync_key`
+        so all DDP ranks activate the exact same patch stem & head every micro-step!
         """
+        step_rng = random.Random(self.tcfg.seed * 1000003 + sync_key)
         valid_ps = [p for p in self.raw_model.cfg.patch_sizes if raw_len >= p * 4]
-        p = random.choice(valid_ps)
+        p = step_rng.choice(valid_ps)
         eff_len = min(raw_len, p * self.tcfg.max_tokens_per_series)
         eff_len = (eff_len // p) * p
-        start = 0 if eff_len == raw_len else random.randint(0, raw_len - eff_len)
+        start = 0 if eff_len == raw_len else step_rng.randint(0, raw_len - eff_len)
 
         n_tok = eff_len // p
         min_pred_tok = max(1, n_tok // 8)
         max_pred_tok = max(min_pred_tok, n_tok // 3)
-        pred_tok = random.randint(min_pred_tok, max_pred_tok)
+        pred_tok = step_rng.randint(min_pred_tok, max_pred_tok)
         ctx_len = (n_tok - pred_tok) * p
         return p, start, eff_len, ctx_len
 
-    def _forward_batch(self, batch, patch_size: int, start: int, eff_len: int, ctx_len: int) -> dict[str, torch.Tensor]:
+    def _forward_with_fn(self, forward_callable, batch, patch_size: int, start: int, eff_len: int, ctx_len: int) -> dict[str, torch.Tensor]:
         enable_adapter = self.tcfg.phase == "adapter"
         if self.tcfg.phase == "backbone":
             obs_w, clean_w = batch
             obs_slice = obs_w[:, start : start + eff_len].to(self.device, non_blocking=True)
             clean_slice = clean_w[:, start : start + eff_len].to(self.device, non_blocking=True)
-            return self.model(
+            return forward_callable(
                 x_window=obs_slice,
                 y_future_clean=clean_slice[:, ctx_len:],
                 ctx_len=ctx_len,
@@ -264,7 +289,7 @@ class TimeH2OTrainer:
             x_slice = x_win[:, :, start : start + eff_len].to(self.device, non_blocking=True)
             y_slice = y_clean_tgt[:, start : start + eff_len].to(self.device, non_blocking=True)
             roles_dev = obs_roles.to(self.device, non_blocking=True)
-            return self.model(
+            return forward_callable(
                 x_window=x_slice,
                 y_future_clean=y_slice[:, ctx_len:],
                 ctx_len=ctx_len,
@@ -274,11 +299,17 @@ class TimeH2OTrainer:
                 y_ctx_clean=None,
             )
 
+    def _forward_batch(self, batch, patch_size: int, start: int, eff_len: int, ctx_len: int) -> dict[str, torch.Tensor]:
+        return self._forward_with_fn(self.model, batch, patch_size, start, eff_len, ctx_len)
+
+    def _eval_batch_raw(self, batch, patch_size: int, start: int, eff_len: int, ctx_len: int) -> dict[str, torch.Tensor]:
+        return self._forward_with_fn(self.raw_model, batch, patch_size, start, eff_len, ctx_len)
+
     @torch.no_grad()
     def evaluate(self, val_loader: DataLoader) -> dict[str, float]:
-        self.model.eval()
+        self.raw_model.eval()
         raw_len = self.tcfg.window_len
-        eval_ps = [p for p in (4, 8, 16) if raw_len >= p * 4] or [self.model.cfg.patch_sizes[0]]
+        eval_ps = [p for p in (4, 8, 16) if raw_len >= p * 4] or [self.raw_model.cfg.patch_sizes[0]]
 
         losses, maes, wqls, shuf_wqls = [], [], [], []
         use_amp = self.device.type == "cuda"
@@ -292,20 +323,18 @@ class TimeH2OTrainer:
             ctx_len = max(p, min(eff_len - p, ctx_len))
 
             with torch.amp.autocast(self.device.type, dtype=self.amp_dtype, enabled=use_amp):
-                out = self._forward_batch(batch, p, 0, eff_len, ctx_len)
+                out = self._eval_batch_raw(batch, p, 0, eff_len, ctx_len)
                 losses.append(float(out["loss_fut"].item()))
                 maes.append(float(out["mae"].item()))
                 wqls.append(float(out["wql"].item()))
 
-                # Stage 2 Sanity Probe: shuffle covariates across batch to measure genuine causal gain!
                 if self.tcfg.phase == "adapter" and batch[0].shape[0] >= 2:
                     x_win, y_clean_tgt, obs_roles, _ = batch
                     x_shuf = x_win.clone()
-                    # Roll covariate channels (slots 1..V-1) across batch dimension B while keeping Target (slot 0)
                     x_shuf[:, 1:, :] = torch.roll(x_shuf[:, 1:, :], shifts=1, dims=0)
                     roles_shuf = obs_roles.clone()
                     roles_shuf[:, 1:] = torch.roll(roles_shuf[:, 1:], shifts=1, dims=0)
-                    out_shuf = self._forward_batch((x_shuf, y_clean_tgt, roles_shuf, roles_shuf), p, 0, eff_len, ctx_len)
+                    out_shuf = self._eval_batch_raw((x_shuf, y_clean_tgt, roles_shuf, roles_shuf), p, 0, eff_len, ctx_len)
                     shuf_wqls.append(float(out_shuf["wql"].item()))
 
         self.model.train()
@@ -322,10 +351,16 @@ class TimeH2OTrainer:
     def fit(self) -> int:
         pin = self.device.type == "cuda"
         nw = self.tcfg.num_workers if self.device.type == "cuda" else 0
+        sampler = (
+            DistributedSampler(self.train_ds, num_replicas=self.world_size, rank=self.rank, shuffle=True, seed=self.tcfg.seed)
+            if self.world_size > 1
+            else None
+        )
         train_loader = DataLoader(
             self.train_ds,
             batch_size=self.tcfg.batch_size,
-            shuffle=True,
+            shuffle=(sampler is None),
+            sampler=sampler,
             drop_last=True,
             num_workers=nw,
             pin_memory=pin,
@@ -345,16 +380,30 @@ class TimeH2OTrainer:
         t_start = time.perf_counter()
         max_sec = self.tcfg.max_minutes * 60.0
 
+        epoch = 0
+        if sampler is not None:
+            sampler.set_epoch(epoch)
         data_iter = iter(train_loader)
         running_loss = 0.0
         running_wql = 0.0
         log_steps = 0
         t_log = time.perf_counter()
 
+        from contextlib import nullcontext
+
         while self.step < self.tcfg.max_steps:
-            if (time.perf_counter() - t_start) > max_sec:
-                print(f"[Budget Guard] Reached max_minutes={self.tcfg.max_minutes}; saving & exiting cleanly.", flush=True)
-                self.save_checkpoint("ckpt_latest.pt")
+            # Synchronize budget stop across all DDP ranks via tensor broadcast so no rank hangs!
+            stop_now = (time.perf_counter() - t_start) > max_sec
+            if self.world_size > 1:
+                flag = torch.tensor([1 if stop_now else 0], device=self.device)
+                dist.broadcast(flag, src=0)
+                stop_now = bool(flag.item() == 1)
+            if stop_now:
+                if self.is_main:
+                    print(f"[Budget Guard] Reached max_minutes={self.tcfg.max_minutes}; saving & exiting cleanly.", flush=True)
+                    self.save_checkpoint("ckpt_latest.pt")
+                if self.world_size > 1:
+                    dist.barrier()
                 return 2
 
             lr_now = self._update_lr_and_curriculum(self.step)
@@ -362,33 +411,41 @@ class TimeH2OTrainer:
 
             step_loss_val = 0.0
             step_wql_val = 0.0
-            for _ in range(self.tcfg.grad_accum_steps):
+            for micro_idx in range(self.tcfg.grad_accum_steps):
                 try:
                     batch = next(data_iter)
                 except StopIteration:
+                    epoch += 1
+                    if sampler is not None:
+                        sampler.set_epoch(epoch)
                     data_iter = iter(train_loader)
                     batch = next(data_iter)
 
-                p, s_idx, eff_len, ctx_len = self._sample_patch_and_split(self.tcfg.window_len)
-                with torch.amp.autocast(self.device.type, dtype=self.amp_dtype, enabled=use_amp):
-                    out = self._forward_batch(batch, p, s_idx, eff_len, ctx_len)
-                    loss = out["loss"] / float(self.tcfg.grad_accum_steps)
+                sync_key = self.step * self.tcfg.grad_accum_steps + micro_idx
+                p, s_idx, eff_len, ctx_len = self._sample_patch_and_split(self.tcfg.window_len, sync_key=sync_key)
+                skip_ddp_sync = (self.world_size > 1) and (micro_idx < self.tcfg.grad_accum_steps - 1) and hasattr(self.model, "no_sync")
+                sync_ctx = self.model.no_sync() if skip_ddp_sync else nullcontext()
 
-                if self.scaler.is_enabled():
-                    self.scaler.scale(loss).backward()
-                else:
-                    loss.backward()
+                with sync_ctx:
+                    with torch.amp.autocast(self.device.type, dtype=self.amp_dtype, enabled=use_amp):
+                        out = self._forward_batch(batch, p, s_idx, eff_len, ctx_len)
+                        loss = out["loss"] / float(self.tcfg.grad_accum_steps)
+
+                    if self.scaler.is_enabled():
+                        self.scaler.scale(loss).backward()
+                    else:
+                        loss.backward()
 
                 step_loss_val += float(out["loss_fut"].item()) / float(self.tcfg.grad_accum_steps)
                 step_wql_val += float(out["wql"].item()) / float(self.tcfg.grad_accum_steps)
 
             if self.scaler.is_enabled():
                 self.scaler.unscale_(self.optimizer)
-                torch.nn.utils.clip_grad_norm_(self.model.parameters(), self.tcfg.grad_clip)
+                torch.nn.utils.clip_grad_norm_(self.raw_model.parameters(), self.tcfg.grad_clip)
                 self.scaler.step(self.optimizer)
                 self.scaler.update()
             else:
-                torch.nn.utils.clip_grad_norm_(self.model.parameters(), self.tcfg.grad_clip)
+                torch.nn.utils.clip_grad_norm_(self.raw_model.parameters(), self.tcfg.grad_clip)
                 self.optimizer.step()
 
             self.step += 1
@@ -397,57 +454,64 @@ class TimeH2OTrainer:
             log_steps += 1
 
             if self.step % self.tcfg.log_every == 0 or self.step == 1:
-                dt = time.perf_counter() - t_log
-                steps_per_s = log_steps / max(1e-6, dt)
-                avg_l = running_loss / log_steps
-                avg_w = running_wql / log_steps
-                rec = {"type": "train", "step": self.step, "loss": round(avg_l, 5), "wql": round(avg_w, 5), "lr": lr_now}
-                self.train_history.append(rec)
-                append_jsonl(rec, os.path.join(self.save_dir, "metrics.jsonl"))
-                print(
-                    f"[Step {self.step:6d}/{self.tcfg.max_steps}] "
-                    f"loss={avg_l:.4f} | wql={avg_w:.4f} | "
-                    f"lr={lr_now:.2e} | {steps_per_s:.2f} step/s",
-                    flush=True,
-                )
+                if self.is_main:
+                    dt = time.perf_counter() - t_log
+                    steps_per_s = log_steps / max(1e-6, dt)
+                    avg_l = running_loss / log_steps
+                    avg_w = running_wql / log_steps
+                    rec = {"type": "train", "step": self.step, "loss": round(avg_l, 5), "wql": round(avg_w, 5), "lr": lr_now}
+                    self.train_history.append(rec)
+                    append_jsonl(rec, os.path.join(self.save_dir, "metrics.jsonl"))
+                    print(
+                        f"[Step {self.step:6d}/{self.tcfg.max_steps}] "
+                        f"loss={avg_l:.4f} | wql={avg_w:.4f} | "
+                        f"lr={lr_now:.2e} | {steps_per_s:.2f} step/s",
+                        flush=True,
+                    )
                 running_loss = 0.0
                 running_wql = 0.0
                 log_steps = 0
                 t_log = time.perf_counter()
 
             if self.step % self.tcfg.val_every == 0 or self.step == self.tcfg.max_steps:
-                v_metrics = self.evaluate(val_loader)
-                v_metrics["step"] = self.step
-                self.history.append(v_metrics)
-                append_jsonl({"type": "val", **v_metrics}, os.path.join(self.save_dir, "metrics.jsonl"))
-                save_training_curves_png(self.train_history, self.history, self.tcfg.phase, self.stage_dir, self.save_dir)
-                try:
-                    preview_batch = next(iter(val_loader))
-                    p_ctx = int(self.tcfg.window_len * 0.75 // 16) * 16
-                    p_ctx = max(16, min(self.tcfg.window_len - 16, p_ctx))
-                    save_forecast_preview_png(
-                        self.raw_model, preview_batch, self.tcfg.phase,
-                        ctx_len=p_ctx, pred_len=min(128, self.tcfg.window_len - p_ctx),
-                        device=self.device, stage_dir=self.stage_dir, save_dir=self.save_dir,
+                if self.is_main:
+                    v_metrics = self.evaluate(val_loader)
+                    v_metrics["step"] = self.step
+                    self.history.append(v_metrics)
+                    append_jsonl({"type": "val", **v_metrics}, os.path.join(self.save_dir, "metrics.jsonl"))
+                    save_training_curves_png(self.train_history, self.history, self.tcfg.phase, self.stage_dir, self.save_dir)
+                    try:
+                        preview_batch = next(iter(val_loader))
+                        p_ctx = int(self.tcfg.window_len * 0.75 // 16) * 16
+                        p_ctx = max(16, min(self.tcfg.window_len - 16, p_ctx))
+                        save_forecast_preview_png(
+                            self.raw_model, preview_batch, self.tcfg.phase,
+                            ctx_len=p_ctx, pred_len=min(128, self.tcfg.window_len - p_ctx),
+                            device=self.device, stage_dir=self.stage_dir, save_dir=self.save_dir,
+                        )
+                    except Exception as plot_err:
+                        print(f"[Plot Warn] {plot_err}", flush=True)
+                    probe_str = (
+                        f" | shuf_wql={v_metrics['val_wql_shuffled']:.4f} (cov_gain={v_metrics['cov_gain_wql']:+.4f})"
+                        if "cov_gain_wql" in v_metrics
+                        else ""
                     )
-                except Exception as plot_err:
-                    print(f"[Plot Warn] {plot_err}", flush=True)
-                probe_str = (
-                    f" | shuf_wql={v_metrics['val_wql_shuffled']:.4f} (cov_gain={v_metrics['cov_gain_wql']:+.4f})"
-                    if "cov_gain_wql" in v_metrics
-                    else ""
-                )
-                print(
-                    f"  >> [Val @ {self.step}] val_loss={v_metrics['val_loss']:.4f} | "
-                    f"val_wql={v_metrics['val_wql']:.4f} | val_mae={v_metrics['val_mae']:.4f}{probe_str}",
-                    flush=True,
-                )
-                if v_metrics["val_loss"] < self.best_val_loss:
-                    self.best_val_loss = v_metrics["val_loss"]
-                    self.save_checkpoint("ckpt_best.pt")
+                    print(
+                        f"  >> [Val @ {self.step}] val_loss={v_metrics['val_loss']:.4f} | "
+                        f"val_wql={v_metrics['val_wql']:.4f} | val_mae={v_metrics['val_mae']:.4f}{probe_str}",
+                        flush=True,
+                    )
+                    if v_metrics["val_loss"] < self.best_val_loss:
+                        self.best_val_loss = v_metrics["val_loss"]
+                        self.save_checkpoint("ckpt_best.pt")
+                if self.world_size > 1:
+                    dist.barrier()
 
             if self.step % self.tcfg.save_every == 0 or self.step == self.tcfg.max_steps:
                 self.save_checkpoint("ckpt_latest.pt")
+                if self.world_size > 1:
+                    dist.barrier()
 
-        print(f"=== Phase '{self.tcfg.phase}' finished ({self.step} steps) | best_val_loss={self.best_val_loss:.4f} ===", flush=True)
+        if self.is_main:
+            print(f"=== Phase '{self.tcfg.phase}' finished ({self.step} steps) | best_val_loss={self.best_val_loss:.4f} ===", flush=True)
         return 0

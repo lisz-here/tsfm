@@ -8,6 +8,7 @@ from pathlib import Path
 import random
 import numpy as np
 import torch
+import torch.distributed as dist
 
 from tsfm.data import TimeH2OMMapDataset, stage_shards_to_local_ssd
 from tsfm.models import TimeH2OConfig, TimeH2OModel
@@ -30,6 +31,26 @@ def _seed_everything(seed: int) -> None:
         torch.cuda.manual_seed_all(seed)
 
 
+def _init_distributed(requested_device: str) -> tuple[torch.device, int, int, int]:
+    """Auto-detect `torchrun` DDP environment (`WORLD_SIZE > 1`) vs standalone execution."""
+    world_size = int(os.environ.get("WORLD_SIZE", "1"))
+    if world_size > 1:
+        rank = int(os.environ["RANK"])
+        local_rank = int(os.environ["LOCAL_RANK"])
+        if torch.cuda.is_available() and requested_device in ("auto", "cuda"):
+            torch.cuda.set_device(local_rank)
+            device = torch.device(f"cuda:{local_rank}")
+            torch.set_float32_matmul_precision("high")
+            torch.backends.cuda.matmul.allow_tf32 = True
+            backend = "nccl"
+        else:
+            device = torch.device("cpu")
+            backend = "gloo"
+        dist.init_process_group(backend=backend)
+        return device, rank, world_size, local_rank
+    return resolve_device(requested_device), 0, 1, 0
+
+
 def _run_single_phase(
     phase: str,
     preset_cfg: dict,
@@ -37,6 +58,9 @@ def _run_single_phase(
     device: torch.device,
     local_cache_dir: str | None,
     stage_ckpt_dir: str,
+    rank: int = 0,
+    world_size: int = 1,
+    local_rank: int = 0,
 ) -> int:
     phase_overrides = dict(preset_cfg[phase])
     if args.max_steps > 0:
@@ -49,24 +73,25 @@ def _run_single_phase(
         phase_overrides["batch_size"] = args.batch_size
     if args.grad_accum > 0:
         phase_overrides["grad_accum_steps"] = args.grad_accum
-    elif device.type == "cuda":
+    elif device.type == "cuda" and world_size == 1:
         # Auto-collapse grad_accum into single larger batch on L4 (22.5GB) / A100 (40GB+) for higher throughput
-        vram_gb = torch.cuda.get_device_properties(0).total_memory / (1024 ** 3)
+        vram_gb = torch.cuda.get_device_properties(device).total_memory / (1024 ** 3)
         if vram_gb >= 20.0 and int(phase_overrides.get("grad_accum_steps", 1)) > 1:
             eff_bs = int(phase_overrides["batch_size"]) * int(phase_overrides["grad_accum_steps"])
             if phase == "backbone" or vram_gb >= 35.0:
                 phase_overrides["batch_size"] = eff_bs
                 phase_overrides["grad_accum_steps"] = 1
             else:
-                # L4 22.5GB in 12-var adapter phase: double batch_size and halve grad_accum safely
                 phase_overrides["batch_size"] = int(phase_overrides["batch_size"]) * 2
                 phase_overrides["grad_accum_steps"] = max(1, int(phase_overrides["grad_accum_steps"]) // 2)
 
+    if args.num_workers >= 0:
+        phase_overrides["num_workers"] = args.num_workers
+
     max_tok = int(phase_overrides.pop("max_tokens_per_series", preset_cfg.get("max_tokens_per_series", 512)))
     if phase == "adapter" and device.type == "cuda":
-        vram_gb = torch.cuda.get_device_properties(0).total_memory / (1024 ** 3)
+        vram_gb = torch.cuda.get_device_properties(device).total_memory / (1024 ** 3)
         if vram_gb < 20.0:
-            # T4 (15GB, no FlashAttention-2): cap tokens at 256 in 12-var adapter phase to avoid quadratic SDPA spikes
             max_tok = min(max_tok, 256)
 
     curriculum_mode = args.curriculum or str(preset_cfg.get("curriculum_mode", "two_stage"))
@@ -91,10 +116,11 @@ def _run_single_phase(
     if args.resume == "auto" and os.path.exists(latest_ckpt):
         meta = torch.load(latest_ckpt, map_location="cpu", weights_only=False)
         if int(meta.get("step", 0)) >= tcfg.max_steps:
-            print(f"[{phase}] Already completed ({meta['step']}/{tcfg.max_steps} steps) in {phase_save_dir}, skipping.", flush=True)
+            if rank == 0:
+                print(f"[{phase}] Already completed ({meta['step']}/{tcfg.max_steps} steps) in {phase_save_dir}, skipping.", flush=True)
             return 0
 
-    # Stage only the pools required by this phase onto fast local NVMe SSD
+    # Stage only the pools required by this phase onto fast local NVMe SSD (rank 0 copies, others wait)
     data_root = os.path.abspath(args.data_root)
     if phase == "backbone":
         raw_dirs = [
@@ -107,8 +133,14 @@ def _run_single_phase(
         raw_dirs = [os.path.join(data_root, "multivariate_tcm")]
         real_dirs = None
 
-    active_dirs = stage_shards_to_local_ssd(raw_dirs, local_cache_dir)
-    staged_real = stage_shards_to_local_ssd(real_dirs, local_cache_dir) if real_dirs else None
+    if rank == 0:
+        active_dirs = stage_shards_to_local_ssd(raw_dirs, local_cache_dir)
+        staged_real = stage_shards_to_local_ssd(real_dirs, local_cache_dir) if real_dirs else None
+    if world_size > 1:
+        dist.barrier()
+    if rank != 0:
+        active_dirs = stage_shards_to_local_ssd(raw_dirs, local_cache_dir)
+        staged_real = stage_shards_to_local_ssd(real_dirs, local_cache_dir) if real_dirs else None
 
     ds_stage = "univariate" if phase == "backbone" else "covariate"
     init_Mix = (0.20, 0.60) if (staged_real and curriculum_mode == "anneal_only") else ((0.20, 0.10) if staged_real else (0.0, 0.0))
@@ -143,6 +175,9 @@ def _run_single_phase(
         save_dir=phase_save_dir,
         stage_dir=os.path.join(stage_ckpt_dir, phase),
         device=device,
+        rank=rank,
+        world_size=world_size,
+        local_rank=local_rank,
     )
 
     best_ckpt = os.path.join(phase_save_dir, "ckpt_best.pt")
@@ -178,7 +213,12 @@ def _run_single_phase(
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="From-Scratch TimeH2O Pretraining & Covariate Adapter CLI")
     p.add_argument("--config", type=str, default=str(_default_train_config_path()))
-    p.add_argument("--preset", type=str, default="small_l4", choices=("smoke", "tiny_l4", "small_l4", "small_anneal_real", "base_108m"))
+    p.add_argument(
+        "--preset",
+        type=str,
+        default="small_l4",
+        choices=("smoke", "tiny_l4", "small_l4", "small_anneal_real", "server_24g", "server_anneal_24g", "base_108m", "base_ddp"),
+    )
     p.add_argument("--phase", type=str, default="both", choices=("backbone", "adapter", "both"))
     p.add_argument("--data-root", type=str, required=True, help="Root dir containing univariate_kernelsynth / univariate_tsi / multivariate_tcm")
     p.add_argument("--save-root", type=str, required=True, help="Persistent checkpoint directory (e.g. Google Drive)")
@@ -196,7 +236,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--batch-size", type=int, default=0, help="Override batch size")
     p.add_argument("--backbone-lr-mult", type=float, default=0.0, help="Trunk LR multiplier during adapter phase (0.0 = strictly frozen)")
     p.add_argument("--max-minutes", type=float, default=180.0, help="Session time budget before clean checkpoint exit")
-    p.add_argument("--grad-accum", type=int, default=0, help="Override grad_accum_steps (e.g. 1 on L4/A100)")
+    p.add_argument("--grad-accum", type=int, default=0, help="Override grad_accum_steps (e.g. 1 on L4/A100/4090)")
+    p.add_argument("--num-workers", type=int, default=-1, help="Override DataLoader num_workers (e.g. 4~8 on multi-core servers)")
     p.add_argument("--compile", action="store_true", help="Enable torch.compile kernel fusion on GPU")
     p.add_argument("--device", type=str, default="auto")
     p.add_argument("--seed", type=int, default=20261205)
@@ -205,11 +246,11 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
-    _seed_everything(args.seed)
+    device, rank, world_size, local_rank = _init_distributed(args.device)
+    _seed_everything(args.seed + rank)
     with open(args.config, "r", encoding="utf-8") as f:
         cfg = json.load(f)
 
-    device = resolve_device(args.device)
     preset_cfg = cfg["presets"][args.preset]
 
     if args.local_cache == "none":
@@ -227,15 +268,27 @@ def main(argv: list[str] | None = None) -> int:
     else:
         stage_ckpt_dir = os.path.join(os.path.abspath(args.save_root), "_staging_ckpts")
 
-    gpu_str = torch.cuda.get_device_name(0) if device.type == "cuda" else "CPU"
-    print(f"=== TimeH2O Pretrain CLI | device={device} ({gpu_str}) | preset={args.preset} | phase={args.phase} ===", flush=True)
+    if rank == 0:
+        gpu_str = torch.cuda.get_device_name(device) if device.type == "cuda" else "CPU"
+        print(
+            f"=== TimeH2O Pretrain CLI | device={device} ({gpu_str}) | world_size={world_size} | "
+            f"preset={args.preset} | phase={args.phase} ===",
+            flush=True,
+        )
 
     phases = ("backbone", "adapter") if args.phase == "both" else (args.phase,)
-    for ph in phases:
-        rc = _run_single_phase(ph, preset_cfg, args, device, local_cache_dir, stage_ckpt_dir)
-        if rc != 0:
-            return rc
-    return 0
+    try:
+        for ph in phases:
+            rc = _run_single_phase(
+                ph, preset_cfg, args, device, local_cache_dir, stage_ckpt_dir,
+                rank=rank, world_size=world_size, local_rank=local_rank,
+            )
+            if rc != 0:
+                return rc
+        return 0
+    finally:
+        if world_size > 1 and dist.is_initialized():
+            dist.destroy_process_group()
 
 
 if __name__ == "__main__":
