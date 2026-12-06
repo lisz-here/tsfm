@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import gc
 import json
 import os
 from pathlib import Path
@@ -61,12 +62,19 @@ def _run_single_phase(
                 phase_overrides["batch_size"] = int(phase_overrides["batch_size"]) * 2
                 phase_overrides["grad_accum_steps"] = max(1, int(phase_overrides["grad_accum_steps"]) // 2)
 
+    max_tok = int(phase_overrides.pop("max_tokens_per_series", preset_cfg.get("max_tokens_per_series", 512)))
+    if phase == "adapter" and device.type == "cuda":
+        vram_gb = torch.cuda.get_device_properties(0).total_memory / (1024 ** 3)
+        if vram_gb < 20.0:
+            # T4 (15GB, no FlashAttention-2): cap tokens at 256 in 12-var adapter phase to avoid quadratic SDPA spikes
+            max_tok = min(max_tok, 256)
+
     curriculum_mode = args.curriculum or str(preset_cfg.get("curriculum_mode", "two_stage"))
     tcfg = TrainConfig(
         phase=phase,
         model_preset=args.model_preset or preset_cfg["model_preset"],
         window_len=args.window_len if args.window_len > 0 else int(preset_cfg["window_len"]),
-        max_tokens_per_series=int(preset_cfg.get("max_tokens_per_series", 512)),
+        max_tokens_per_series=max_tok,
         backbone_lr_mult=args.backbone_lr_mult,
         max_minutes=args.max_minutes,
         use_compile=args.compile,
@@ -158,7 +166,13 @@ def _run_single_phase(
         else:
             print("[Warn] Starting 'adapter' phase without a pretrained Stage 1 backbone checkpoint!", flush=True)
 
-    return trainer.fit()
+    try:
+        return trainer.fit()
+    finally:
+        del trainer, model, train_ds, val_ds
+        gc.collect()
+        if device.type == "cuda":
+            torch.cuda.empty_cache()
 
 
 def build_parser() -> argparse.ArgumentParser:

@@ -22,7 +22,7 @@
       "window_len": 2048,
       "max_tokens_per_series": 512,
       "backbone": {"batch_size": 32, "grad_accum_steps": 2, "max_steps": 10000, "warmup_steps": 500, "peak_lr": 1.0e-3, "log_every": 50, "val_every": 500, "val_batches": 24, "save_every": 1000},
-      "adapter":  {"batch_size": 8,  "grad_accum_steps": 4, "max_steps": 3000,  "warmup_steps": 200, "peak_lr": 8.0e-4, "log_every": 50, "val_every": 250, "val_batches": 24, "save_every": 500}
+      "adapter":  {"batch_size": 4,  "grad_accum_steps": 8, "max_steps": 3000,  "warmup_steps": 200, "peak_lr": 8.0e-4, "log_every": 50, "val_every": 250, "val_batches": 24, "save_every": 500}
     },
     "small_anneal_real": {
       "description": "TimeH2O-Small Stage-2 公开真实数据退火精调配方 (60% Real + 20% TSMixup + 20% Synth, 温和余弦退火)",
@@ -31,7 +31,7 @@
       "window_len": 2048,
       "max_tokens_per_series": 512,
       "backbone": {"batch_size": 32, "grad_accum_steps": 2, "max_steps": 2000, "warmup_steps": 100, "peak_lr": 3.0e-4, "min_lr_ratio": 0.01, "log_every": 25, "val_every": 250, "val_batches": 24, "save_every": 500},
-      "adapter":  {"batch_size": 8,  "grad_accum_steps": 4, "max_steps": 1000, "warmup_steps": 80,  "peak_lr": 4.0e-4, "min_lr_ratio": 0.02, "log_every": 25, "val_every": 200, "val_batches": 24, "save_every": 500}
+      "adapter":  {"batch_size": 4,  "grad_accum_steps": 8, "max_steps": 1000, "warmup_steps": 80,  "peak_lr": 4.0e-4, "min_lr_ratio": 0.02, "log_every": 25, "val_every": 200, "val_batches": 24, "save_every": 500}
     },
     "base_108m": {
       "description": "TimeH2O-Base (~108.5M, 24层完整版) 旗舰规模配方（建议 L4 大梯度累积或 A100）",

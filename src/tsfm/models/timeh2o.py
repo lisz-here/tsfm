@@ -4,6 +4,7 @@ from typing import Sequence
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from torch.utils.checkpoint import checkpoint
 
 from .config import TimeH2OConfig
 from .parity_layers import (
@@ -180,6 +181,7 @@ class TimeH2OModel(nn.Module):
 
         q_tensor = torch.tensor(cfg.quantiles, dtype=torch.float32)
         self.register_buffer("quantiles_buf", q_tensor, persistent=False)
+        self.grad_checkpointing: bool = False
 
     def configure_trainable_phase(self, phase: str = "backbone", backbone_lr_mult: float = 0.0) -> dict[str, int]:
         """
@@ -244,8 +246,12 @@ class TimeH2OModel(nn.Module):
             is_future[:, :, ctx_len:] = 1.0
 
         h = self.stem(z_vals, valid_mask, is_future, roles, patch_size=patch_size)
+        use_grad_ckpt = self.training and (self.grad_checkpointing or V > 1)
         for blk in self.blocks:
-            h = blk(h, roles, enable_adapter=enable_adapter)
+            if use_grad_ckpt:
+                h = checkpoint(blk, h, roles, enable_adapter, use_reentrant=False)
+            else:
+                h = blk(h, roles, enable_adapter=enable_adapter)
         return h, center, scale
 
     def forward(self, *args, **kwargs) -> dict[str, torch.Tensor]:
