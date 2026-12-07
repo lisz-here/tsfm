@@ -230,7 +230,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--preset",
         type=str,
         default="small_l4",
-        choices=("smoke", "tiny_l4", "small_l4", "small_anneal_real", "server_24g", "server_anneal_24g", "base_108m", "base_ddp"),
+        help="Training recipe name from configs/train_timeh2o_v1.json (e.g. tiny_l4, tiny_anneal_real, tiny_server_24g, tiny_server_anneal_24g, small_l4, small_anneal_real, server_24g, server_anneal_24g, base_108m, base_ddp)",
     )
     p.add_argument("--phase", type=str, default="both", choices=("backbone", "adapter", "both"))
     p.add_argument("--data-root", type=str, required=True, help="Root dir containing univariate_kernelsynth / univariate_tsi / multivariate_tcm")
@@ -265,6 +265,9 @@ def main(argv: list[str] | None = None) -> int:
     with open(args.config, "r", encoding="utf-8") as f:
         cfg = json.load(f)
 
+    if args.preset not in cfg["presets"]:
+        avail = ", ".join(sorted(cfg["presets"].keys()))
+        raise SystemExit(f"cli.py: error: unknown --preset '{args.preset}' (available in {args.config}: {avail})")
     preset_cfg = cfg["presets"][args.preset]
 
     if args.local_cache == "none":
