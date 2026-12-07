@@ -1,11 +1,12 @@
 from __future__ import annotations
 
 from collections import defaultdict
+import json
 import os
 from pathlib import Path
 import shutil
 import time
-from typing import Any, Sequence
+from typing import Any, Callable, Sequence
 import numpy as np
 import torch
 
@@ -13,6 +14,31 @@ from tsfm.datasets_hub.converter import _interp_clean_1d, extract_real_windows_1
 from tsfm.synth.storage import atomic_persist_shard
 
 REPO_ID = "Salesforce/GiftEvalPretrain"
+
+
+def _retry_call(fn: Callable[[], Any], desc: str, retries: int = 4, base_sleep: float = 3.0) -> Any:
+    """Retry transient network / mirror / 429 rate-limit errors with exponential backoff."""
+    last_err: Exception | None = None
+    for attempt in range(1, retries + 1):
+        try:
+            return fn()
+        except Exception as exc:
+            last_err = exc
+            if attempt == retries:
+                break
+            wait_s = base_sleep * (2 ** (attempt - 1))
+            print(f"  [Retry {attempt}/{retries - 1}] {desc} failed ({exc}); retrying in {wait_s:.0f}s...", flush=True)
+            time.sleep(wait_s)
+    assert last_err is not None
+    raise last_err
+
+
+def _save_progress_atomic(path: str, payload: dict[str, Any]) -> None:
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(payload, f, indent=2, ensure_ascii=False)
+    os.replace(tmp, path)
 
 
 def extract_real_multivariate_windows(
@@ -243,19 +269,57 @@ def selective_download_and_shard_gifteval_pretrain(
 
     uni_dir = os.path.join(out_pretrain_root, "gifteval_pretrain_univariate")
     mv_dir = os.path.join(out_pretrain_root, "gifteval_pretrain_multivariate")
+    progress_path = os.path.join(out_pretrain_root, "gifteval_pretrain_progress.json")
     done_marker = os.path.join(out_pretrain_root, "_GIFTEVAL_PRETRAIN_DONE")
     os.makedirs(uni_dir, exist_ok=True)
     os.makedirs(mv_dir, exist_ok=True)
 
-    if os.path.exists(done_marker):
-        u_cnt = len([p for p in os.listdir(uni_dir) if p.startswith("shard_") and p.endswith(".pt")])
-        m_cnt = len([p for p in os.listdir(mv_dir) if p.startswith("shard_") and p.endswith(".pt")])
-        print(f"[GiftEvalPretrain | Skip] Already completed ({u_cnt} uni shards, {m_cnt} mv shards).", flush=True)
-        return {"status": "exists", "uni_shards": u_cnt, "mv_shards": m_cnt}
+    existing_uni = sorted(p for p in os.listdir(uni_dir) if p.startswith("shard_") and p.endswith(".pt"))
+    existing_mv = sorted(p for p in os.listdir(mv_dir) if p.startswith("shard_") and p.endswith(".pt"))
 
+    # Load subset-level resume ledger (supports mid-run interruption AND later budget increases, e.g. 15GB -> 40GB!)
+    completed_subsets: set[str] = set()
+    downloaded_bytes = 0
+    total_uni_wins = 0
+    total_mv_wins = 0
+    processed_subsets: list[dict[str, Any]] = []
+    if os.path.exists(progress_path):
+        try:
+            with open(progress_path, "r", encoding="utf-8") as f:
+                prog = json.load(f)
+            completed_subsets = set(prog.get("completed_subsets", []))
+            downloaded_bytes = int(prog.get("downloaded_bytes", 0))
+            total_uni_wins = int(prog.get("total_uni_windows", 0))
+            total_mv_wins = int(prog.get("total_mv_graphs", 0))
+            processed_subsets = list(prog.get("subsets", []))
+        except Exception:
+            pass
+
+    budget_bytes = int(max_total_gb * (1024 ** 3))
+    subset_cap_bytes = int(max_subset_mb * (1024 ** 2))
+
+    if (os.path.exists(done_marker) and not os.path.exists(progress_path)) or (
+        downloaded_bytes >= int(budget_bytes * 0.97) and len(existing_uni) > 0
+    ):
+        print(
+            f"[GiftEvalPretrain | Skip] Budget {max_total_gb:.1f} GB already satisfied "
+            f"({downloaded_bytes / 1024**3:.2f} GB, {len(existing_uni)} uni shards, {len(existing_mv)} mv shards).",
+            flush=True,
+        )
+        return {
+            "status": "exists",
+            "downloaded_gb": round(downloaded_bytes / (1024 ** 3), 3),
+            "uni_shards": len(existing_uni),
+            "mv_shards": len(existing_mv),
+        }
+
+    hf_token = os.environ.get("HF_TOKEN") or None
     print(f"[GiftEvalPretrain] Scanning remote file tree of {REPO_ID} ...", flush=True)
-    api = HfApi()
-    tree = list(api.list_repo_tree(repo_id=REPO_ID, repo_type="dataset", recursive=True))
+    api = HfApi(token=hf_token)
+    tree = _retry_call(
+        lambda: list(api.list_repo_tree(repo_id=REPO_ID, repo_type="dataset", recursive=True)),
+        desc=f"list_repo_tree({REPO_ID})",
+    )
 
     # Group `.arrow` files by parent subset directory
     subset_arrows: dict[str, list[tuple[str, int]]] = defaultdict(list)
@@ -272,25 +336,42 @@ def selective_download_and_shard_gifteval_pretrain(
         subset_arrows.items(),
         key=lambda kv: sum(sz for _, sz in kv[1]),
     )
-    print(f"[GiftEvalPretrain] Discovered {len(sorted_subsets)} Arrow dataset partitions.", flush=True)
+    print(
+        f"[GiftEvalPretrain] Discovered {len(sorted_subsets)} Arrow partitions | "
+        f"resuming with {len(completed_subsets)} completed ({downloaded_bytes / 1024**3:.2f}/{max_total_gb:.1f} GB).",
+        flush=True,
+    )
 
-    budget_bytes = int(max_total_gb * (1024 ** 3))
-    subset_cap_bytes = int(max_subset_mb * (1024 ** 2))
-    downloaded_bytes = 0
-
-    rng = np.random.default_rng(20261206)
+    rng = np.random.default_rng(20261206 + len(completed_subsets))
     uni_buf: list[tuple[np.ndarray, np.ndarray]] = []
     mv_buf: list[tuple[np.ndarray, np.ndarray, np.ndarray]] = []
-    uni_shard_id = 0
-    mv_shard_id = 0
-    total_uni_wins = 0
-    total_mv_wins = 0
-    processed_subsets = []
+    uni_shard_id = len(existing_uni)
+    mv_shard_id = len(existing_mv)
 
     dl_cache_dir = os.path.join(stage_root, "hf_ge_pretrain_tmp")
     os.makedirs(dl_cache_dir, exist_ok=True)
+    pending_since_ckpt: list[str] = []
+
+    def _checkpoint_progress() -> None:
+        _save_progress_atomic(
+            progress_path,
+            {
+                "updated_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+                "downloaded_bytes": downloaded_bytes,
+                "downloaded_gb": round(downloaded_bytes / (1024 ** 3), 3),
+                "uni_shards": uni_shard_id,
+                "mv_shards": mv_shard_id,
+                "total_uni_windows": total_uni_wins,
+                "total_mv_graphs": total_mv_wins,
+                "completed_subsets": sorted(completed_subsets),
+                "subsets": processed_subsets,
+            },
+        )
 
     for sub_name, files_info in sorted_subsets:
+        if sub_name in completed_subsets:
+            continue
+
         files_sorted = sorted(files_info, key=lambda x: x[0])
         sub_total_b = sum(sz for _, sz in files_sorted)
 
@@ -310,12 +391,16 @@ def selective_download_and_shard_gifteval_pretrain(
         local_arrows = []
         try:
             for rpath, _ in chosen_files:
-                lp = hf_hub_download(
-                    repo_id=REPO_ID,
-                    filename=rpath,
-                    repo_type="dataset",
-                    local_dir=dl_cache_dir,
-                    local_dir_use_symlinks=False,
+                lp = _retry_call(
+                    lambda rp=rpath: hf_hub_download(
+                        repo_id=REPO_ID,
+                        filename=rp,
+                        repo_type="dataset",
+                        local_dir=dl_cache_dir,
+                        local_dir_use_symlinks=False,
+                        token=hf_token,
+                    ),
+                    desc=f"hf_hub_download({rpath})",
                 )
                 local_arrows.append(lp)
             downloaded_bytes += need_b
@@ -331,6 +416,7 @@ def selective_download_and_shard_gifteval_pretrain(
             )
             total_uni_wins += n_u
             total_mv_wins += n_m
+            pending_since_ckpt.append(sub_name)
             processed_subsets.append({"subset": sub_name, "mb": round(need_b / 1024**2, 1), "uni_wins": n_u, "mv_wins": n_m})
             print(
                 f"  [GE-Pretrain | {len(processed_subsets):3d}] {sub_name:35s} "
@@ -339,16 +425,24 @@ def selective_download_and_shard_gifteval_pretrain(
                 flush=True,
             )
 
+            flushed_any = False
             if len(uni_buf) >= uni_shard_size:
                 uni_shard_id, _ = flush_windows_to_shards(
                     uni_buf, shard_size=uni_shard_size, next_shard_id=uni_shard_id,
                     stage_dir=os.path.join(stage_root, "ge_uni_stage"), final_shard_dir=uni_dir, force_all=False,
                 )
+                flushed_any = True
             if len(mv_buf) >= mv_shard_size:
                 mv_shard_id, _ = flush_multivariate_windows_to_shards(
                     mv_buf, shard_size=mv_shard_size, next_shard_id=mv_shard_id,
                     stage_dir=os.path.join(stage_root, "ge_mv_stage"), final_shard_dir=mv_dir, force_all=False,
                 )
+                flushed_any = True
+            if flushed_any:
+                # Mark subsets whose windows are mostly persisted so restarts resume cleanly
+                completed_subsets.update(pending_since_ckpt)
+                pending_since_ckpt.clear()
+                _checkpoint_progress()
         except Exception as exc:
             print(f"  [GE-Pretrain | Warn] Skipped {sub_name}: {exc}", flush=True)
         finally:
@@ -366,6 +460,9 @@ def selective_download_and_shard_gifteval_pretrain(
             stage_dir=os.path.join(stage_root, "ge_mv_stage"), final_shard_dir=mv_dir, force_all=True,
         )
 
+    completed_subsets.update(pending_since_ckpt)
+    pending_since_ckpt.clear()
+    _checkpoint_progress()
     shutil.rmtree(dl_cache_dir, ignore_errors=True)
     Path(done_marker).touch()
     print(

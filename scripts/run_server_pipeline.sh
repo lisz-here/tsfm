@@ -123,12 +123,8 @@ for stage in $STAGES; do
                 --out-dir "$SYNTH_DIR"
             ;;
         datasets)
-            echo ">>> [Stage: datasets] 下载公开预训练集、精选 GiftEvalPretrain (${GIFTEVAL_PRETRAIN_MAX_GB}GB) 与 GIFT-Eval -> $WORK_ROOT"
-            python3 -u -m tsfm.datasets_hub.cli \
-                --drive-root "$WORK_ROOT" \
-                --mode all \
-                --tier "$DATASETS_TIER" \
-                --ge-max-gb "$GIFTEVAL_PRETRAIN_MAX_GB"
+            echo ">>> [Stage: datasets] 下载零泄漏公开预训练集、精选 GiftEvalPretrain 与官方 GIFT-Eval -> $WORK_ROOT"
+            bash "$REPO_ROOT/scripts/download_datasets_server.sh"
             ;;
         pretrain)
             echo ">>> [Stage: pretrain] Stage-1 纯合成底座预训练 ($TRAIN_PRESET) -> $STAGE1_SAVE"

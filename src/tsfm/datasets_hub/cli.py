@@ -11,7 +11,7 @@ import urllib.request
 import numpy as np
 
 from .converter import extract_real_windows_1d, flush_windows_to_shards
-from .gifteval_pretrain import selective_download_and_shard_gifteval_pretrain
+from .gifteval_pretrain import _retry_call, selective_download_and_shard_gifteval_pretrain
 
 
 def _default_cfg_path() -> Path:
@@ -129,7 +129,7 @@ def is_gifteval_safe(subset_name: str, gifteval_dir: str | None = None) -> bool:
     return True
 
 
-def download_gifteval_repo(out_bench_root: str, stage_root: str) -> dict[str, Any]:
+def download_gifteval_repo(out_bench_root: str, stage_root: str, max_workers: int = 8) -> dict[str, Any]:
     """Download official `Salesforce/GiftEval` benchmark repository preserving exact Arrow hierarchy."""
     from huggingface_hub import snapshot_download
 
@@ -140,14 +140,48 @@ def download_gifteval_repo(out_bench_root: str, stage_root: str) -> dict[str, An
         return {"status": "exists", "path": final_dir}
 
     t0 = time.perf_counter()
+    hf_token = os.environ.get("HF_TOKEN") or None
+    is_colab_drive = os.path.abspath(final_dir).startswith("/content/drive/")
+
+    if not is_colab_drive:
+        # Local Linux server NVMe/disk fast-path: download directly into final_dir with native resume & zero double-copy!
+        os.makedirs(final_dir, exist_ok=True)
+        print(f"[GIFT-Eval | Direct Pull] Downloading Salesforce/GiftEval -> {final_dir} (workers={max_workers}) ...", flush=True)
+        _retry_call(
+            lambda: snapshot_download(
+                repo_id="Salesforce/GiftEval",
+                repo_type="dataset",
+                local_dir=final_dir,
+                local_dir_use_symlinks=False,
+                max_workers=max_workers,
+                token=hf_token,
+            ),
+            desc="snapshot_download(Salesforce/GiftEval)",
+        )
+        shutil.rmtree(os.path.join(final_dir, ".cache"), ignore_errors=True)
+        total_bytes = sum(
+            os.path.getsize(os.path.join(r, fn))
+            for r, _, files in os.walk(final_dir)
+            for fn in files
+        )
+        Path(marker).touch()
+        gb = round(total_bytes / (1024 ** 3), 3)
+        print(f"[GIFT-Eval | OK] Ready at {final_dir} ({gb} GB in {(time.perf_counter() - t0)/60:.1f} min)", flush=True)
+        return {"status": "ok", "path": final_dir, "gb": gb}
+
     stage_dir = os.path.join(stage_root, "gift_eval_dl")
     os.makedirs(stage_dir, exist_ok=True)
     print("[GIFT-Eval | Pull] Downloading Salesforce/GiftEval via snapshot_download ...", flush=True)
-    snapshot_download(
-        repo_id="Salesforce/GiftEval",
-        repo_type="dataset",
-        local_dir=stage_dir,
-        local_dir_use_symlinks=False,
+    _retry_call(
+        lambda: snapshot_download(
+            repo_id="Salesforce/GiftEval",
+            repo_type="dataset",
+            local_dir=stage_dir,
+            local_dir_use_symlinks=False,
+            max_workers=max_workers,
+            token=hf_token,
+        ),
+        desc="snapshot_download(Salesforce/GiftEval)",
     )
 
     # Copy dataset subdirectories incrementally to Google Drive so large multi-GB transfer is safe & resumable
@@ -253,6 +287,99 @@ def build_gifteval_clean_pretrain_shards(
 
     print(f"[GIFT-Clean Shards | OK] Built {next_id} zero-leakage shards ({total_wins} windows) | kept={kept_subsets} | excluded={dropped_subsets}", flush=True)
     return {"clean_shards": next_id, "total_windows": total_wins, "kept": kept_subsets, "excluded": dropped_subsets}
+
+
+def download_clean_chronos_pretrain_direct(
+    cfg: dict,
+    out_pretrain_root: str,
+    gifteval_dir: str,
+    stage_root: str,
+) -> dict[str, Any]:
+    """
+    Streamlined server downloader: checks leakage BEFORE downloading, pulls ONLY GIFT-Eval-safe
+    `autogluon/chronos_datasets` subsets, converts directly into `tsfm_shards_univariate_gifteval_clean/`,
+    and immediately cleans temporary download cache so disk usage stays minimal!
+    """
+    from datasets import load_dataset
+
+    clean_shard_dir = os.path.join(out_pretrain_root, "tsfm_shards_univariate_gifteval_clean")
+    os.makedirs(clean_shard_dir, exist_ok=True)
+    existing = sorted(p for p in os.listdir(clean_shard_dir) if p.startswith("shard_") and p.endswith(".pt"))
+    if existing:
+        print(f"[Chronos-Clean | Skip] Already built {len(existing)} zero-leakage shards in {clean_shard_dir}", flush=True)
+        return {"clean_shards": len(existing), "path": clean_shard_dir}
+
+    # If raw_arrow/ happens to exist already, reuse it instead of re-downloading
+    raw_arrow_root = os.path.join(out_pretrain_root, "raw_arrow")
+    if os.path.isdir(raw_arrow_root) and os.listdir(raw_arrow_root):
+        return build_gifteval_clean_pretrain_shards(cfg, out_pretrain_root, gifteval_dir, stage_root)
+
+    seq_len = int(cfg["seq_len"])
+    stride = int(cfg["stride"])
+    ds_rates = tuple(int(r) for r in cfg["downsample_rates"])
+    max_nan_ratio = float(cfg["max_nan_ratio"])
+    shard_size = int(cfg["shard_size"])
+    hf_token = os.environ.get("HF_TOKEN") or None
+
+    kept_subsets, skipped_overlap = [], []
+    buf: list[tuple[np.ndarray, np.ndarray]] = []
+    next_id = 0
+    total_wins = 0
+    tmp_hf_cache = os.path.join(stage_root, "chronos_hf_tmp")
+
+    for spec in cfg["pretrain_hf_subsets"]:
+        repo = spec["repo"]
+        name = spec["name"]
+        max_s = spec.get("max_series", None)
+
+        if not is_gifteval_safe(name, gifteval_dir):
+            skipped_overlap.append(name)
+            print(f"  [Leakage Guard] Skipping download of '{name}' (overlaps with GIFT-Eval)", flush=True)
+            continue
+
+        t0 = time.perf_counter()
+        os.makedirs(tmp_hf_cache, exist_ok=True)
+        try:
+            print(f"[Chronos-Clean | Pull] Downloading {repo} :: {name} ...", flush=True)
+            ds_obj = _retry_call(
+                lambda r=repo, n=name: load_dataset(r, n, split="train", cache_dir=tmp_hf_cache, token=hf_token),
+                desc=f"load_dataset({repo}/{name})",
+            )
+            kept_subsets.append(name)
+            sub_wins = 0
+            for s1d in _iter_1d_series_from_hf(ds_obj, max_series=max_s):
+                wins = extract_real_windows_1d(
+                    s1d, seq_len=seq_len, stride=stride, downsample_rates=ds_rates, max_nan_ratio=max_nan_ratio
+                )
+                if wins:
+                    buf.extend(wins)
+                    sub_wins += len(wins)
+                    total_wins += len(wins)
+                    if len(buf) >= shard_size:
+                        next_id, _ = flush_windows_to_shards(
+                            buf, shard_size=shard_size, next_shard_id=next_id,
+                            stage_dir=os.path.join(stage_root, "gift_clean_shards"),
+                            final_shard_dir=clean_shard_dir, force_all=False,
+                        )
+            print(f"[Chronos-Clean | OK] {name} -> +{sub_wins} windows ({time.perf_counter() - t0:.1f}s)", flush=True)
+        except Exception as exc:
+            print(f"[Chronos-Clean | Warn] Skipped {name}: {exc}", flush=True)
+        finally:
+            shutil.rmtree(tmp_hf_cache, ignore_errors=True)
+
+    if buf:
+        next_id, _ = flush_windows_to_shards(
+            buf, shard_size=shard_size, next_shard_id=next_id,
+            stage_dir=os.path.join(stage_root, "gift_clean_shards"),
+            final_shard_dir=clean_shard_dir, force_all=True,
+        )
+
+    print(
+        f"[Chronos-Clean | DONE] Built {next_id} zero-leakage shards ({total_wins} windows) | "
+        f"kept={kept_subsets} | excluded={skipped_overlap}",
+        flush=True,
+    )
+    return {"clean_shards": next_id, "total_windows": total_wins, "kept": kept_subsets, "excluded": skipped_overlap}
 
 
 def download_ltsf_csvs(csv_specs: list[dict], out_bench_root: str, stage_root: str) -> list[dict]:
@@ -464,14 +591,51 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--mode",
         type=str,
-        default="all",
-        choices=("all", "pretrain", "benchmarks", "gifteval", "gifteval_pretrain"),
+        default="server",
+        choices=("server", "all", "pretrain", "benchmarks", "gifteval", "gifteval_pretrain"),
+        help="'server' pulls ONLY zero-leakage pretrain pools (Chronos-clean + GiftEvalPretrain) + official GIFT-Eval benchmark",
     )
     p.add_argument("--tier", type=str, default="core", choices=("core", "full"), help="'core' pulls curated high-value suite; 'full' pulls all fev configs")
     p.add_argument("--ge-max-gb", type=float, default=15.0, help="Download budget cap (GB) when pulling Salesforce/GiftEvalPretrain")
     p.add_argument("--ge-max-subset-mb", type=float, default=800.0, help="Per-subset full-download threshold (MB) for GiftEvalPretrain")
-    p.add_argument("--stage-dir", type=str, default="", help="Local fast temp dir on Colab VM")
+    p.add_argument("--max-workers", type=int, default=8, help="Parallel download threads for HuggingFace snapshot_download")
+    p.add_argument("--stage-dir", type=str, default="", help="Local fast temp dir")
     return p
+
+
+def _dir_stats(path: str) -> tuple[int, float]:
+    if not os.path.isdir(path):
+        return 0, 0.0
+    shards = [fn for fn in os.listdir(path) if fn.startswith("shard_") and fn.endswith(".pt")]
+    total_b = sum(
+        os.path.getsize(os.path.join(r, fn))
+        for r, _, files in os.walk(path)
+        for fn in files
+    )
+    return len(shards), total_b / (1024 ** 3)
+
+
+def _print_dataset_readiness_summary(drive_root: str) -> None:
+    pre_root = os.path.join(drive_root, "timeh2o_real_pretrain_v1")
+    ben_root = os.path.join(drive_root, "timeh2o_benchmarks_v1")
+    checks = [
+        ("Chronos Zero-Leakage Univariate", os.path.join(pre_root, "tsfm_shards_univariate_gifteval_clean"), True),
+        ("GiftEvalPretrain Univariate",     os.path.join(pre_root, "gifteval_pretrain_univariate"), True),
+        ("GiftEvalPretrain Multivariate",   os.path.join(pre_root, "gifteval_pretrain_multivariate"), True),
+        ("Official Salesforce/GiftEval",    os.path.join(ben_root, "gift_eval"), False),
+    ]
+    print("\n================ Dataset Assets Readiness ================", flush=True)
+    for label, path, is_shard_pool in checks:
+        n_sh, gb = _dir_stats(path)
+        if is_shard_pool:
+            ok = n_sh > 0
+            detail = f"{n_sh:4d} shards | {gb:6.2f} GB"
+        else:
+            ok = os.path.exists(os.path.join(path, "_SUCCESS"))
+            detail = f"{('READY' if ok else 'MISSING'):>11s} | {gb:6.2f} GB"
+        mark = "OK" if ok else "--"
+        print(f"  [{mark}] {label:33s} : {detail} ({path})", flush=True)
+    print("==========================================================", flush=True)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -496,6 +660,35 @@ def main(argv: list[str] | None = None) -> int:
     print(f"    Benchmarks Dir   : {bench_out}", flush=True)
 
     t0 = time.perf_counter()
+    if args.mode == "server":
+        # 1. Official GIFT-Eval benchmark first (so exact directory overlap check is live)
+        ge_res = download_gifteval_repo(bench_out, stage_root, max_workers=args.max_workers)
+        # 2. Zero-leakage Chronos pretrain shards directly (no wasted overlapping downloads or extra raw copies)
+        clean_res = download_clean_chronos_pretrain_direct(
+            cfg,
+            out_pretrain_root=pretrain_out,
+            gifteval_dir=os.path.join(bench_out, "gift_eval"),
+            stage_root=stage_root,
+        )
+        _write_json_atomic(
+            {"updated_at": time.strftime("%Y-%m-%d %H:%M:%S"), "gift_eval": ge_res, "gifteval_clean_pretrain": clean_res},
+            os.path.join(bench_out, "gift_eval_manifest.json"),
+        )
+        # 3. Budget-capped resumable Salesforce/GiftEvalPretrain (univariate + multivariate covariate shards)
+        if args.ge_max_gb > 0:
+            ge_pt = selective_download_and_shard_gifteval_pretrain(
+                out_pretrain_root=pretrain_out,
+                stage_root=stage_root,
+                seq_len=int(cfg["seq_len"]),
+                stride=int(cfg["stride"]),
+                max_subset_mb=args.ge_max_subset_mb,
+                max_total_gb=args.ge_max_gb,
+            )
+            _write_json_atomic(
+                {"updated_at": time.strftime("%Y-%m-%d %H:%M:%S"), **ge_pt},
+                os.path.join(pretrain_out, "gifteval_pretrain_manifest.json"),
+            )
+
     if args.mode in ("all", "pretrain"):
         pt_summary = download_and_shard_pretrain_real(cfg, pretrain_out, stage_root)
         _write_json_atomic(
@@ -517,7 +710,7 @@ def main(argv: list[str] | None = None) -> int:
         )
 
     if args.mode in ("all", "gifteval"):
-        ge_res = download_gifteval_repo(bench_out, stage_root)
+        ge_res = download_gifteval_repo(bench_out, stage_root, max_workers=args.max_workers)
         clean_res = build_gifteval_clean_pretrain_shards(
             cfg,
             out_pretrain_root=pretrain_out,
@@ -529,7 +722,7 @@ def main(argv: list[str] | None = None) -> int:
             os.path.join(bench_out, "gift_eval_manifest.json"),
         )
 
-    if args.mode in ("all", "gifteval_pretrain"):
+    if args.mode in ("all", "gifteval_pretrain") and args.ge_max_gb > 0:
         ge_pt = selective_download_and_shard_gifteval_pretrain(
             out_pretrain_root=pretrain_out,
             stage_root=stage_root,
@@ -544,6 +737,7 @@ def main(argv: list[str] | None = None) -> int:
         )
 
     shutil.rmtree(stage_root, ignore_errors=True)
+    _print_dataset_readiness_summary(drive_root)
     print(f"=== Dataset Hub Sync Finished in {(time.perf_counter() - t0) / 60.0:.1f} min ===", flush=True)
     return 0
 

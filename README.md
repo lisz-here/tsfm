@@ -19,8 +19,12 @@ bash scripts/setup_server.sh
 ```
 
 ### 2. 编辑根目录 `.env` 并后台启动
-直接在 `.env` 中配置空闲卡号（`CUDA_VISIBLE_DEVICES=0,1`）、数据盘路径（`WORK_ROOT=/data/tsfm`）、模型规模（`TRAIN_PRESET=server_24g` 或 `base_ddp`）与要执行的阶段（`STAGES`），然后一行启动：
+直接在 `.env` 中配置空闲卡号（`CUDA_VISIBLE_DEVICES=0,1`）、数据盘路径（`WORK_ROOT=/data/tsfm`）、HuggingFace 镜像/Token（`HF_ENDPOINT` / `HF_TOKEN`，缓存自动隔离在 `$WORK_ROOT/.hf_cache` 不占 `/home` 系统盘）、模型规模（`TRAIN_PRESET`）与要执行的阶段（`STAGES`）：
 ```bash
+# (可选) 纯 CPU 单独后台先把真实数据集与 GIFT-Eval 下好（不占 GPU，支持断点续传与后续增量扩容）
+nohup bash scripts/download_datasets_server.sh > download_datasets.log 2>&1 &
+
+# 一键后台启动全链路训练与打榜
 nohup bash scripts/run_server_pipeline.sh > pipeline.log 2>&1 &
 tail -f pipeline.log
 ```
