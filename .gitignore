@@ -20,6 +20,7 @@ env/
 # Local data / outputs / temp shards (root-anchored so src/tsfm/data/ stays tracked!)
 /data/
 /outputs/
+/result/
 /workspace/
 /external/
 /tmp_*/

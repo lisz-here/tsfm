@@ -252,14 +252,37 @@ class TimeH2OTrainer:
 
     def _sample_patch_and_split(self, raw_len: int, sync_key: int) -> tuple[int, int, int, int]:
         """
-        Choose `patch_size` P in `{2, 4, 8, 16}` deterministically from `sync_key`
-        so all DDP ranks activate the exact same patch stem & head every micro-step!
+        Multi-resolution window & context-length sampler (deterministic from `sync_key` across DDP ranks):
+          - 55% full long window (`1024 ~ 2048` steps) for long-context mastery
+          - 25% medium window (`256 ~ 768` steps) for daily / multi-week series
+          - 20% short window (`48 ~ 256` steps) for weekly / monthly / quarterly / yearly series (M4, ETT-W, births)
         """
         step_rng = random.Random(self.tcfg.seed * 1000003 + sync_key)
         valid_ps = [p for p in self.raw_model.cfg.patch_sizes if raw_len >= p * 4]
         p = step_rng.choice(valid_ps)
-        eff_len = min(raw_len, p * self.tcfg.max_tokens_per_series)
-        eff_len = (eff_len // p) * p
+        max_eff = (min(raw_len, p * self.tcfg.max_tokens_per_series) // p) * p
+
+        bucket_u = step_rng.random()
+        min_len = p * 4  # At least 3 context patches + 1 horizon patch
+        if bucket_u < 0.20 and max_eff > min_len:
+            # Ultra-short context regime (e.g. 32 ~ 256 steps; favor finer patch sizes 2/4/8 when available)
+            fine_ps = [fp for fp in valid_ps if fp <= 8]
+            if fine_ps:
+                p = step_rng.choice(fine_ps)
+                min_len = p * 4
+                max_eff = (min(raw_len, p * self.tcfg.max_tokens_per_series) // p) * p
+            hi = min(max_eff, max(min_len, 256))
+            n_tok = step_rng.randint(min_len // p, max(min_len // p, hi // p))
+            eff_len = n_tok * p
+        elif bucket_u < 0.45 and max_eff > max(min_len, 256):
+            # Medium context regime (256 ~ 768 steps)
+            lo = max(min_len, min(256, max_eff))
+            hi = min(max_eff, max(lo, 768))
+            n_tok = step_rng.randint(lo // p, max(lo // p, hi // p))
+            eff_len = n_tok * p
+        else:
+            eff_len = max_eff
+
         start = 0 if eff_len == raw_len else step_rng.randint(0, raw_len - eff_len)
 
         n_tok = eff_len // p
@@ -275,6 +298,20 @@ class TimeH2OTrainer:
             obs_w, clean_w = batch
             obs_slice = obs_w[:, start : start + eff_len].to(self.device, non_blocking=True)
             clean_slice = clean_w[:, start : start + eff_len].to(self.device, non_blocking=True)
+
+            # Simulate ragged batched inference (left-NaN-padded short series inside a long buffer) on 25% of train steps!
+            y_ctx_sup = clean_slice[:, :ctx_len]
+            if self.raw_model.training and ctx_len >= max(64, patch_size * 6) and random.random() < 0.25:
+                B = obs_slice.shape[0]
+                obs_slice = obs_slice.clone()
+                y_ctx_sup = y_ctx_sup.clone()
+                min_keep = max(24, patch_size * 3)
+                for b_i in range(B):
+                    if random.random() < 0.6:
+                        keep_len = random.randint(min_keep, max(min_keep, min(256, ctx_len - patch_size)))
+                        obs_slice[b_i, : ctx_len - keep_len] = float("nan")
+                        y_ctx_sup[b_i, : ctx_len - keep_len] = float("nan")
+
             return forward_callable(
                 x_window=obs_slice,
                 y_future_clean=clean_slice[:, ctx_len:],
@@ -282,7 +319,7 @@ class TimeH2OTrainer:
                 patch_size=patch_size,
                 roles=None,
                 enable_adapter=False,
-                y_ctx_clean=clean_slice[:, :ctx_len],
+                y_ctx_clean=y_ctx_sup,
             )
         else:
             x_win, y_clean_tgt, obs_roles, _ = batch

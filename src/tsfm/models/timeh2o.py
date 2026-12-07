@@ -136,20 +136,35 @@ def pinball_quantile_loss(
     target: torch.Tensor,
     quantiles: torch.Tensor,
     non_crossing_weight: float = 0.05,
+    mask: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """
     Pinball loss across Q quantiles + symmetric non-crossing regularization (computed in fp32 for T4 fp16 stability).
     pred_q: [..., L_h, Q]
     target: [..., L_h]
+    mask  : optional [..., L_h] float/bool mask (1.0 valid, 0.0 masked/NaN)
     """
     pq = pred_q.float()
     tg = target.float()
     diff = tg.unsqueeze(-1) - pq  # [..., L_h, Q]
     q = quantiles.view(*([1] * (pq.ndim - 1)), -1).float()
-    pinball = torch.maximum(q * diff, (q - 1.0) * diff).mean()
+    elem = torch.maximum(q * diff, (q - 1.0) * diff)
+
+    if mask is not None:
+        w = mask.float().unsqueeze(-1)
+        denom = (w.sum() * pq.shape[-1]).clamp_min(1.0)
+        pinball = (elem * w).sum() / denom
+    else:
+        pinball = elem.mean()
 
     if non_crossing_weight > 0 and pq.shape[-1] > 1:
-        crossing = F.relu(pq[..., :-1] - pq[..., 1:]).mean()
+        cross_elem = F.relu(pq[..., :-1] - pq[..., 1:])
+        if mask is not None:
+            w = mask.float().unsqueeze(-1)
+            c_denom = (w.sum() * cross_elem.shape[-1]).clamp_min(1.0)
+            crossing = (cross_elem * w).sum() / c_denom
+        else:
+            crossing = cross_elem.mean()
         return pinball + non_crossing_weight * crossing
     return pinball
 
@@ -284,15 +299,15 @@ class TimeH2OModel(nn.Module):
         z_pred_fut = self.forecast_head(h_target[:, t_ctx_tok:, :], patch_size=patch_size)  # [B, L_pred, Q]
         tgt_center = center[:, 0]  # [B, 1]
         tgt_scale = scale[:, 0]    # [B, 1]
-        z_true_fut, _ = self.revin.normalize(y_future_clean, tgt_center, tgt_scale)
-        loss_fut = pinball_quantile_loss(z_pred_fut, z_true_fut, self.quantiles_buf)
+        z_true_fut, valid_fut = self.revin.normalize(y_future_clean, tgt_center, tgt_scale)
+        loss_fut = pinball_quantile_loss(z_pred_fut, z_true_fut, self.quantiles_buf, mask=valid_fut)
 
         total_loss = loss_fut
         # 2. Optional dense auxiliary next-patch loss on context tokens [0 : t_ctx_tok - 1] -> patches [1 : t_ctx_tok]
         if y_ctx_clean is not None and self.cfg.aux_ctx_loss_weight > 0 and t_ctx_tok > 1:
             z_pred_ctx = self.aux_next_patch_head(h_target[:, : t_ctx_tok - 1, :], patch_size=patch_size)
-            z_true_ctx, _ = self.revin.normalize(y_ctx_clean[:, patch_size:ctx_len], tgt_center, tgt_scale)
-            loss_ctx = pinball_quantile_loss(z_pred_ctx, z_true_ctx, self.quantiles_buf)
+            z_true_ctx, valid_ctx = self.revin.normalize(y_ctx_clean[:, patch_size:ctx_len], tgt_center, tgt_scale)
+            loss_ctx = pinball_quantile_loss(z_pred_ctx, z_true_ctx, self.quantiles_buf, mask=valid_ctx)
             total_loss = total_loss + self.cfg.aux_ctx_loss_weight * loss_ctx
 
         with torch.no_grad():
@@ -334,7 +349,11 @@ class TimeH2OModel(nn.Module):
         use_patches = tuple(patch_sizes) if patch_sizes is not None else self.cfg.patch_sizes
 
         preds_accum = []
+        min_p = min(use_patches)
         for p in use_patches:
+            # Skip overly coarse patch sizes on ultra-short contexts (< 3 patches), always keeping finest patch
+            if p > min_p and L_ctx < p * 3:
+                continue
             # Left-pad context with NaNs if L_ctx is not divisible by p; right-pad pred_len up to multiple of p
             pad_left = (p - (L_ctx % p)) % p
             p_ctx_len = L_ctx + pad_left
