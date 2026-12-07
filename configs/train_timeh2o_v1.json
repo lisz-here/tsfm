@@ -9,12 +9,21 @@
       "adapter":  {"batch_size": 4, "grad_accum_steps": 1, "max_steps": 6, "warmup_steps": 2, "peak_lr": 1e-3, "log_every": 2, "val_every": 3, "val_batches": 2, "save_every": 6}
     },
     "tiny_l4": {
-      "description": "TimeH2O-Tiny (~6.1M) 快速从头预训练配方（单张 L4/T4 约 20~35 分钟跑完两阶段）",
+      "description": "TimeH2O-Tiny (~5.4M) 快速从头预训练配方（单张 L4/T4 约 20~35 分钟跑完两阶段）",
       "model_preset": "tiny",
       "window_len": 2048,
       "max_tokens_per_series": 512,
       "backbone": {"batch_size": 64, "grad_accum_steps": 1, "max_steps": 5000, "warmup_steps": 300, "peak_lr": 1.5e-3, "log_every": 50, "val_every": 250, "val_batches": 20, "save_every": 500},
-      "adapter":  {"batch_size": 16, "grad_accum_steps": 2, "max_steps": 2000, "warmup_steps": 150, "peak_lr": 1.0e-3, "log_every": 50, "val_every": 200, "val_batches": 20, "save_every": 500}
+      "adapter":  {"batch_size": 8,  "grad_accum_steps": 4, "max_steps": 2000, "warmup_steps": 150, "peak_lr": 1.0e-3, "log_every": 50, "val_every": 200, "val_batches": 20, "save_every": 500}
+    },
+    "tiny_anneal_real": {
+      "description": "TimeH2O-Tiny (~5.4M) Stage-2 公开真实数据退火精调配方 (60% Real + 20% TSMixup + 20% Synth, 温和余弦退火)",
+      "model_preset": "tiny",
+      "curriculum_mode": "anneal_only",
+      "window_len": 2048,
+      "max_tokens_per_series": 512,
+      "backbone": {"batch_size": 64, "grad_accum_steps": 1, "max_steps": 2000, "warmup_steps": 100, "peak_lr": 4.0e-4, "min_lr_ratio": 0.01, "log_every": 25, "val_every": 250, "val_batches": 24, "save_every": 500},
+      "adapter":  {"batch_size": 8,  "grad_accum_steps": 4, "max_steps": 1000, "warmup_steps": 80,  "peak_lr": 5.0e-4, "min_lr_ratio": 0.02, "log_every": 25, "val_every": 200, "val_batches": 24, "save_every": 500}
     },
     "small_l4": {
       "description": "TimeH2O-Small (~29.2M) Stage-1 纯合成底座主力配方",
@@ -40,6 +49,23 @@
       "max_tokens_per_series": 512,
       "backbone": {"batch_size": 16, "grad_accum_steps": 4, "max_steps": 20000, "warmup_steps": 1000, "peak_lr": 6.0e-4, "log_every": 50, "val_every": 500, "val_batches": 24, "save_every": 1000},
       "adapter":  {"batch_size": 4,  "grad_accum_steps": 8, "max_steps": 5000,  "warmup_steps": 300,  "peak_lr": 5.0e-4, "log_every": 50, "val_every": 250, "val_batches": 24, "save_every": 500}
+    },
+    "tiny_server_24g": {
+      "description": "普通 Linux 服务器 24GB+ 显卡 TimeH2O-Tiny (~5.4M) 极速从头预训练配方",
+      "model_preset": "tiny",
+      "window_len": 2048,
+      "max_tokens_per_series": 512,
+      "backbone": {"batch_size": 128, "grad_accum_steps": 1, "num_workers": 4, "max_steps": 5000, "warmup_steps": 300, "peak_lr": 1.5e-3, "log_every": 50, "val_every": 250, "val_batches": 24, "save_every": 500},
+      "adapter":  {"batch_size": 32,  "grad_accum_steps": 1, "num_workers": 4, "max_steps": 2000, "warmup_steps": 150, "peak_lr": 1.0e-3, "log_every": 50, "val_every": 200, "val_batches": 24, "save_every": 500}
+    },
+    "tiny_server_anneal_24g": {
+      "description": "普通 Linux 服务器 24GB+ 显卡 TimeH2O-Tiny (~5.4M) Stage-2 公开真实数据退火配方",
+      "model_preset": "tiny",
+      "curriculum_mode": "anneal_only",
+      "window_len": 2048,
+      "max_tokens_per_series": 512,
+      "backbone": {"batch_size": 128, "grad_accum_steps": 1, "num_workers": 4, "max_steps": 2000, "warmup_steps": 100, "peak_lr": 4.0e-4, "min_lr_ratio": 0.01, "log_every": 25, "val_every": 250, "val_batches": 24, "save_every": 500},
+      "adapter":  {"batch_size": 32,  "grad_accum_steps": 1, "num_workers": 4, "max_steps": 1200, "warmup_steps": 80,  "peak_lr": 5.0e-4, "min_lr_ratio": 0.02, "log_every": 25, "val_every": 200, "val_batches": 24, "save_every": 500}
     },
     "server_24g": {
       "description": "普通 Linux 服务器 24GB+ 显卡专属高吞吐配方 (适配单卡/多卡 RTX 3090 / 4090 / A10 / L40S)",

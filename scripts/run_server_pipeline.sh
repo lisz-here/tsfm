@@ -173,14 +173,14 @@ for stage in $STAGES; do
             echo ">>> [Stage: eval] 运行官方 GIFT-Eval 零样本打榜 ($EVAL_SCOPE) -> $EVAL_OUT"
             MODELS_LIST=()
             if [ -f "$STAGE1_SAVE/adapter/ckpt_best.pt" ]; then
-                MODELS_LIST+=("stage1_synth=$STAGE1_SAVE/adapter/ckpt_best.pt")
+                MODELS_LIST+=("stage1_${TRAIN_PRESET}=$STAGE1_SAVE/adapter/ckpt_best.pt")
             elif [ -f "$STAGE1_SAVE/backbone/ckpt_best.pt" ]; then
-                MODELS_LIST+=("stage1_synth=$STAGE1_SAVE/backbone/ckpt_best.pt")
+                MODELS_LIST+=("stage1_${TRAIN_PRESET}=$STAGE1_SAVE/backbone/ckpt_best.pt")
             fi
             if [ -f "$STAGE2_SAVE/adapter/ckpt_best.pt" ]; then
-                MODELS_LIST+=("stage2_real_anneal=$STAGE2_SAVE/adapter/ckpt_best.pt")
+                MODELS_LIST+=("stage2_${ANNEAL_PRESET}=$STAGE2_SAVE/adapter/ckpt_best.pt")
             elif [ -f "$STAGE2_SAVE/backbone/ckpt_best.pt" ]; then
-                MODELS_LIST+=("stage2_real_anneal=$STAGE2_SAVE/backbone/ckpt_best.pt")
+                MODELS_LIST+=("stage2_${ANNEAL_PRESET}=$STAGE2_SAVE/backbone/ckpt_best.pt")
             fi
             python3 -u -m tsfm.eval.gift_eval_cli \
                 --gift-eval-dir "$GIFT_EVAL_DIR" \
