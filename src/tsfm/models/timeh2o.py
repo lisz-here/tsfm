@@ -386,3 +386,36 @@ class TimeH2OModel(nn.Module):
         # Enforce monotone quantile ordering at inference
         ens_sorted, _ = torch.sort(ens, dim=-1)
         return ens_sorted
+
+    def save_pretrained(
+        self,
+        save_directory: str,
+        dtype: str | torch.dtype = "float32",
+        extra_metadata: dict | None = None,
+        stage_dir: str | None = None,
+    ) -> str:
+        """Save standard HuggingFace-style model folder (`config.json` + `model.safetensors`)."""
+        from .hf_hub import save_hf_bundle
+
+        return save_hf_bundle(
+            self,
+            save_directory=save_directory,
+            dtype=dtype,
+            extra_metadata=extra_metadata,
+            stage_dir=stage_dir,
+        )
+
+    @classmethod
+    def from_pretrained(
+        cls,
+        pretrained_model_name_or_path: str,
+        map_location: str | torch.device = "cpu",
+    ) -> "TimeH2OModel":
+        """Load `TimeH2OModel` from an HF folder (`config.json` + `model.safetensors`), run dir, or `.pt` ckpt."""
+        from .hf_hub import load_state_and_config
+
+        cfg, state = load_state_and_config(pretrained_model_name_or_path, map_location=map_location)
+        model = cls(cfg).to(map_location)
+        model.load_state_dict(state, strict=True)
+        model.eval()
+        return model

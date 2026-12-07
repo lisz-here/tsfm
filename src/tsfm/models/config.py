@@ -1,7 +1,7 @@
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass
-from typing import Tuple
+from dataclasses import asdict, dataclass, fields
+from typing import Any, Tuple
 
 
 @dataclass
@@ -25,11 +25,20 @@ class TimeH2OConfig:
     aux_ctx_loss_weight: float = 0.2  # Auxiliary next-patch causal loss on observed context tokens
 
     def __post_init__(self) -> None:
+        self.patch_sizes = tuple(int(p) for p in self.patch_sizes)
+        self.quantiles = tuple(float(q) for q in self.quantiles)
         assert self.d_model % 2 == 0, "d_model must be even for parity split"
         assert self.d_ff % 2 == 0, "d_ff must be even for parity split"
         assert self.d_model % self.n_heads == 0, "d_model must be divisible by n_heads"
         head_dim = self.d_model // self.n_heads
         assert head_dim % 4 == 0, "head_dim must be divisible by 4 (even parity split + 2D RoPE pairs)"
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> "TimeH2OConfig":
+        """Construct `TimeH2OConfig` from a HuggingFace `config.json` or checkpoint dict, ignoring extra HF fields."""
+        valid_keys = {f.name for f in fields(cls)}
+        filtered = {k: v for k, v in data.items() if k in valid_keys}
+        return cls(**filtered)
 
     @property
     def head_dim(self) -> int:

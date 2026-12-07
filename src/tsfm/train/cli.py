@@ -196,9 +196,17 @@ def _run_single_phase(
             raise FileNotFoundError(f"--init-ckpt not found: {args.init_ckpt}")
         trainer.load_checkpoint(args.init_ckpt, weights_only_init=True)
     elif phase == "adapter":
+        cand_hf = os.path.join(os.path.abspath(args.save_root), "backbone", "hf_best")
         cand_best = os.path.join(os.path.abspath(args.save_root), "backbone", "ckpt_best.pt")
         cand_last = os.path.join(os.path.abspath(args.save_root), "backbone", "ckpt_latest.pt")
-        init_path = cand_best if os.path.exists(cand_best) else (cand_last if os.path.exists(cand_last) else args.init_ckpt)
+        if os.path.exists(os.path.join(cand_hf, "model.safetensors")):
+            init_path = cand_hf
+        elif os.path.exists(cand_best):
+            init_path = cand_best
+        elif os.path.exists(cand_last):
+            init_path = cand_last
+        else:
+            init_path = args.init_ckpt
         if init_path and os.path.exists(init_path):
             trainer.load_checkpoint(init_path, weights_only_init=True)
             if args.warmstart_adapter_ckpt and os.path.exists(args.warmstart_adapter_ckpt):

@@ -15,6 +15,7 @@ from torch.utils.data.distributed import DistributedSampler
 
 from tsfm.data.dataset import TimeH2OMMapDataset
 from tsfm.models import TimeH2OConfig, TimeH2OModel
+from tsfm.models.hf_hub import load_state_and_config
 from tsfm.train.plotting import append_jsonl, save_forecast_preview_png, save_training_curves_png
 
 
@@ -200,33 +201,35 @@ class TimeH2OTrainer:
         return cfg.peak_lr * mult
 
     def load_checkpoint(self, ckpt_path: str, weights_only_init: bool = False) -> None:
+        if weights_only_init or os.path.isdir(ckpt_path) or ckpt_path.endswith(".safetensors"):
+            _, clean_state = load_state_and_config(ckpt_path, map_location=self.device)
+            self.raw_model.load_state_dict(clean_state, strict=True)
+            if self.is_main:
+                print(f"[Init] Loaded pretrained weights from {ckpt_path} for phase='{self.tcfg.phase}'", flush=True)
+            return
+
         ckpt = torch.load(ckpt_path, map_location=self.device, weights_only=False)
         clean_state = {k.replace("._orig_mod.", "."): v for k, v in ckpt["model_state"].items()}
         if any(k.startswith("_orig_mod.") for k in clean_state):
             clean_state = {k.removeprefix("_orig_mod."): v for k, v in clean_state.items()}
         self.raw_model.load_state_dict(clean_state, strict=True)
-        if not weights_only_init:
+        if "optimizer_state" in ckpt:
             self.optimizer.load_state_dict(ckpt["optimizer_state"])
-            if "scaler_state" in ckpt and self.scaler.is_enabled():
-                self.scaler.load_state_dict(ckpt["scaler_state"])
-            self.step = int(ckpt.get("step", 0))
-            self.best_val_loss = float(ckpt.get("best_val_loss", float("inf")))
-            self.history = list(ckpt.get("history", []))
-            self.train_history = list(ckpt.get("train_history", []))
-            if self.is_main:
-                print(f"[Resume] Restored full training state from {ckpt_path} at step={self.step}", flush=True)
-        else:
-            if self.is_main:
-                print(f"[Init] Loaded pretrained weights from {ckpt_path} for phase='{self.tcfg.phase}'", flush=True)
+        if "scaler_state" in ckpt and self.scaler.is_enabled():
+            self.scaler.load_state_dict(ckpt["scaler_state"])
+        self.step = int(ckpt.get("step", 0))
+        self.best_val_loss = float(ckpt.get("best_val_loss", float("inf")))
+        self.history = list(ckpt.get("history", []))
+        self.train_history = list(ckpt.get("train_history", []))
+        if self.is_main:
+            print(f"[Resume] Restored full training state from {ckpt_path} at step={self.step}", flush=True)
 
     def load_adapter_warmstart(self, adapter_ckpt_path: str) -> None:
         """Overlay ONLY adapter parameters (`variate_attn` & `role_emb`) onto an already-loaded annealed trunk."""
-        ckpt = torch.load(adapter_ckpt_path, map_location=self.device, weights_only=False)
-        src_state = {k.replace("._orig_mod.", "."): v for k, v in ckpt["model_state"].items()}
+        _, src_state = load_state_and_config(adapter_ckpt_path, map_location=self.device)
         cur_state = self.raw_model.state_dict()
         copied = 0
-        for k, v in src_state.items():
-            k_clean = k.removeprefix("_orig_mod.")
+        for k_clean, v in src_state.items():
             if ("variate_attn" in k_clean or "role_emb" in k_clean) and k_clean in cur_state:
                 cur_state[k_clean] = v
                 copied += 1
@@ -234,21 +237,52 @@ class TimeH2OTrainer:
         if self.is_main:
             print(f"[Warmstart] Overlaid {copied} adapter tensors from {adapter_ckpt_path} onto annealed trunk", flush=True)
 
-    def save_checkpoint(self, filename: str) -> None:
+    def save_checkpoint(self, filename: str, include_optimizer: bool = True) -> None:
         if not self.is_main:
             return
-        payload = {
+        payload: dict[str, Any] = {
             "step": self.step,
             "model_config": self.raw_model.cfg.to_dict(),
             "train_config": self.tcfg.to_dict(),
             "model_state": self.raw_model.state_dict(),
-            "optimizer_state": self.optimizer.state_dict(),
-            "scaler_state": self.scaler.state_dict(),
             "best_val_loss": self.best_val_loss,
             "history": self.history,
             "train_history": self.train_history,
         }
+        if include_optimizer:
+            payload["optimizer_state"] = self.optimizer.state_dict()
+            payload["scaler_state"] = self.scaler.state_dict()
         _atomic_save_ckpt(payload, self.stage_dir, self.save_dir, filename)
+
+    def export_hf_best(self) -> None:
+        """
+        Export standard HuggingFace model folder (`config.json` + `model.safetensors`):
+          1. Phase-specific bundle: `<save_root>/<phase>/hf_best/`
+          2. Run-level canonical bundle: `<save_root>/hf_model/` (always holds the most complete trained model!)
+        """
+        if not self.is_main:
+            return
+        meta = {
+            "model_preset": self.tcfg.model_preset,
+            "phase": self.tcfg.phase,
+            "step": self.step,
+            "best_val_loss": round(float(self.best_val_loss), 6),
+        }
+        hf_stage = os.path.join(self.stage_dir, "_hf_export")
+        phase_hf_dir = os.path.join(self.save_dir, "hf_best")
+        self.raw_model.save_pretrained(phase_hf_dir, dtype="float32", extra_metadata=meta, stage_dir=hf_stage)
+
+        base_name = os.path.basename(os.path.normpath(self.save_dir))
+        if base_name in ("backbone", "adapter"):
+            run_root = os.path.dirname(os.path.normpath(self.save_dir))
+            adapter_done = os.path.exists(os.path.join(run_root, "adapter", "hf_best", "model.safetensors"))
+            if base_name == "adapter" or not adapter_done:
+                self.raw_model.save_pretrained(
+                    os.path.join(run_root, "hf_model"),
+                    dtype="float32",
+                    extra_metadata=meta,
+                    stage_dir=hf_stage,
+                )
 
     def _sample_patch_and_split(self, raw_len: int, sync_key: int) -> tuple[int, int, int, int]:
         """
@@ -540,7 +574,8 @@ class TimeH2OTrainer:
                     )
                     if v_metrics["val_loss"] < self.best_val_loss:
                         self.best_val_loss = v_metrics["val_loss"]
-                        self.save_checkpoint("ckpt_best.pt")
+                        self.save_checkpoint("ckpt_best.pt", include_optimizer=False)
+                        self.export_hf_best()
                 if self.world_size > 1:
                     dist.barrier()
 

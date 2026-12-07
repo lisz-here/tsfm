@@ -123,8 +123,12 @@ for stage in $STAGES; do
                 --out-dir "$SYNTH_DIR"
             ;;
         datasets)
-            echo ">>> [Stage: datasets] 下载零泄漏公开预训练集、精选 GiftEvalPretrain 与官方 GIFT-Eval -> $WORK_ROOT"
-            bash "$REPO_ROOT/scripts/download_datasets_server.sh"
+            echo ">>> [Stage: datasets] 下载公开预训练集、精选 GiftEvalPretrain (${GIFTEVAL_PRETRAIN_MAX_GB}GB) 与 GIFT-Eval -> $WORK_ROOT"
+            python3 -u -m tsfm.datasets_hub.cli \
+                --drive-root "$WORK_ROOT" \
+                --mode all \
+                --tier "$DATASETS_TIER" \
+                --ge-max-gb "$GIFTEVAL_PRETRAIN_MAX_GB"
             ;;
         pretrain)
             echo ">>> [Stage: pretrain] Stage-1 纯合成底座预训练 ($TRAIN_PRESET) -> $STAGE1_SAVE"
@@ -141,8 +145,14 @@ for stage in $STAGES; do
         anneal)
             echo ">>> [Stage: anneal] Stage-2 公开真实数据退火精调 ($ANNEAL_PRESET) -> $STAGE2_SAVE"
             WARM_ARG=()
-            if [ -f "$STAGE1_SAVE/adapter/ckpt_best.pt" ]; then
+            if [ -d "$STAGE1_SAVE/adapter/hf_best" ]; then
+                WARM_ARG=(--warmstart-adapter-ckpt "$STAGE1_SAVE/adapter/hf_best")
+            elif [ -f "$STAGE1_SAVE/adapter/ckpt_best.pt" ]; then
                 WARM_ARG=(--warmstart-adapter-ckpt "$STAGE1_SAVE/adapter/ckpt_best.pt")
+            fi
+            STAGE1_BACKBONE_INIT="$STAGE1_SAVE/backbone/hf_best"
+            if [ ! -f "$STAGE1_BACKBONE_INIT/model.safetensors" ]; then
+                STAGE1_BACKBONE_INIT="$STAGE1_SAVE/backbone/ckpt_best.pt"
             fi
             REAL_UNI_DIRS=()
             [ -d "$REAL_CLEAN_DIR" ] && REAL_UNI_DIRS+=("$REAL_CLEAN_DIR")
@@ -157,7 +167,7 @@ for stage in $STAGES; do
                 --data-root "$SYNTH_DIR" \
                 --real-univariate-dirs "${REAL_UNI_DIRS[@]}" \
                 "${REAL_MV_ARG[@]}" \
-                --init-ckpt "$STAGE1_SAVE/backbone/ckpt_best.pt" \
+                --init-ckpt "$STAGE1_BACKBONE_INIT" \
                 --save-root "$STAGE2_SAVE" \
                 --local-cache none \
                 --resume auto \
@@ -168,12 +178,16 @@ for stage in $STAGES; do
         eval)
             echo ">>> [Stage: eval] 运行官方 GIFT-Eval 零样本打榜 ($EVAL_SCOPE) -> $EVAL_OUT"
             MODELS_LIST=()
-            if [ -f "$STAGE1_SAVE/adapter/ckpt_best.pt" ]; then
+            if [ -f "$STAGE1_SAVE/hf_model/model.safetensors" ]; then
+                MODELS_LIST+=("stage1_${TRAIN_PRESET}=$STAGE1_SAVE/hf_model")
+            elif [ -f "$STAGE1_SAVE/adapter/ckpt_best.pt" ]; then
                 MODELS_LIST+=("stage1_${TRAIN_PRESET}=$STAGE1_SAVE/adapter/ckpt_best.pt")
             elif [ -f "$STAGE1_SAVE/backbone/ckpt_best.pt" ]; then
                 MODELS_LIST+=("stage1_${TRAIN_PRESET}=$STAGE1_SAVE/backbone/ckpt_best.pt")
             fi
-            if [ -f "$STAGE2_SAVE/adapter/ckpt_best.pt" ]; then
+            if [ -f "$STAGE2_SAVE/hf_model/model.safetensors" ]; then
+                MODELS_LIST+=("stage2_${ANNEAL_PRESET}=$STAGE2_SAVE/hf_model")
+            elif [ -f "$STAGE2_SAVE/adapter/ckpt_best.pt" ]; then
                 MODELS_LIST+=("stage2_${ANNEAL_PRESET}=$STAGE2_SAVE/adapter/ckpt_best.pt")
             elif [ -f "$STAGE2_SAVE/backbone/ckpt_best.pt" ]; then
                 MODELS_LIST+=("stage2_${ANNEAL_PRESET}=$STAGE2_SAVE/backbone/ckpt_best.pt")

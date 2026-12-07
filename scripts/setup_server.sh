@@ -22,7 +22,7 @@ for i in range(torch.cuda.device_count()):
 }
 
 echo "=== [2/4] 安装数据集与评测轻量依赖 (不覆盖现有 PyTorch) ==="
-pip install -q "datasets>=2.18" "huggingface_hub>=0.22" "gluonts>=0.15" "toolz" "scipy" "pandas" "matplotlib"
+pip install -q "safetensors>=0.4" "datasets>=2.18" "huggingface_hub>=0.22" "gluonts>=0.15" "toolz" "scipy" "pandas" "matplotlib"
 
 echo "=== [3/4] 拉取并挂载官方 Salesforce GIFT-Eval 评测框架 ==="
 mkdir -p "$REPO_ROOT/external"

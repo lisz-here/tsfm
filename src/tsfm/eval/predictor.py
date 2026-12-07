@@ -10,17 +10,8 @@ FORECAST_KEYS = ["0.1", "0.2", "0.3", "0.4", "0.5", "0.6", "0.7", "0.8", "0.9", 
 
 
 def load_trained_timeh2o(ckpt_path: str, device: torch.device) -> TimeH2OModel:
-    """Load any Stage-1 or Stage-2 `TimeH2OModel` checkpoint cleanly onto `device`."""
-    ckpt = torch.load(ckpt_path, map_location=device, weights_only=False)
-    cfg = TimeH2OConfig(**ckpt["model_config"])
-    model = TimeH2OModel(cfg).to(device)
-    clean_state = {}
-    for k, v in ckpt["model_state"].items():
-        kc = k.replace("._orig_mod.", ".").removeprefix("_orig_mod.")
-        clean_state[kc] = v
-    model.load_state_dict(clean_state, strict=True)
-    model.eval()
-    return model
+    """Load any Stage-1 or Stage-2 `TimeH2OModel` from an HF folder (`config.json` + `model.safetensors`), run dir, or `.pt` ckpt."""
+    return TimeH2OModel.from_pretrained(ckpt_path, map_location=device)
 
 
 class TimeH2OGluonTSPredictor:
